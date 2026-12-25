@@ -1,13 +1,230 @@
-const DEFAULT_MODEL = 'gemini-2.5-flash';
+export const CURATED_GEMINI_MODELS = [
+  { id: 'gemini-3.1-pro-preview', label: 'Gemini 3.1 Pro（最上位・高精度）', tier: 'pro' },
+  { id: 'gemini-3-pro-preview', label: 'Gemini 3 Pro（高難度算数・識図）', tier: 'pro' },
+  { id: 'gemini-3-flash-preview', label: 'Gemini 3 Flash（最新・高速＆高精細）', tier: 'flash' },
+  { id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro（安定・高精度）', tier: 'pro' },
+  { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash（バランス・高速）', tier: 'flash' },
+  { id: 'gemini-2.0-flash', label: 'Gemini 2.0 Flash（軽量・互換）', tier: 'flash' }
+];
+
+export const DEFAULT_OCR_MODEL = 'gemini-3.1-pro-preview';
+export const DEFAULT_CHAT_MODEL = 'gemini-3-flash-preview';
+
+let cachedLiveModels = null;
+let cachedKeySignature = '';
 
 function stripDataUrlPrefix(dataUrl) {
   if (!dataUrl || !dataUrl.includes(',')) return null;
   const [header, base64] = dataUrl.split(',');
   const mimeMatch = header.match(/data:(.*?);base64/);
   return {
-    mimeType: mimeMatch ? mimeMatch[1] : 'image/png',
+    mimeType: mimeMatch ? mimeMatch[1] : 'image/jpeg',
     data: base64
   };
+}
+
+function scoreModelPriority(id, preferTier = 'pro') {
+  const lower = id.toLowerCase();
+  let score = 0;
+
+  // Version weighting (higher version first)
+  const verMatch = lower.match(/gemini-(\d+)(?:\.(\d+))?/);
+  if (verMatch) {
+    const major = Number(verMatch[1]) || 0;
+    const minor = Number(verMatch[2]) || 0;
+    score += major * 100 + minor * 15;
+  }
+
+  // Tier weighting
+  const isPro = lower.includes('pro') || lower.includes('ultra');
+  const isFlash = lower.includes('flash');
+  const isLite = lower.includes('lite') || lower.includes('8b');
+
+  if (preferTier === 'pro') {
+    if (isPro) score += 60;
+    else if (isFlash && !isLite) score += 25;
+    else if (isLite) score += 5;
+  } else {
+    if (isFlash && !isLite) score += 60;
+    else if (isPro) score += 35;
+    else if (isLite) score += 20;
+  }
+
+  // Penalize experimental/deprecated/thinking-only or specialized audio-only aliases slightly
+  if (lower.includes('exp')) score -= 8;
+  if (lower.includes('1.0') || lower.includes('1.5')) score -= 60;
+  if (lower.includes('latest')) score += 10;
+
+  return score;
+}
+
+export async function fetchAvailableGeminiModels(apiKey) {
+  if (!apiKey) return CURATED_GEMINI_MODELS;
+
+  const url = `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(
+    apiKey
+  )}&pageSize=100`;
+
+  const res = await fetch(url);
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`モデル一覧の取得に失敗しました (${res.status}): ${errText.slice(0, 120)}`);
+  }
+
+  const data = await res.json();
+  const models = (data.models || [])
+    .filter((m) => {
+      const name = (m.name || '').replace(/^models\//, '');
+      const methods = m.supportedGenerationMethods || [];
+      if (!methods.includes('generateContent')) return false;
+      if (!name.startsWith('gemini-')) return false;
+      // Exclude image-generation-only, tts-only, robotics, embedding, or legacy vision-only models
+      if (/(embedding|imagen|veo|tts|robotics|computer-use|image-generation|aqa)/i.test(name)) {
+        return false;
+      }
+      return true;
+    })
+    .map((m) => {
+      const id = m.name.replace(/^models\//, '');
+      const isPro = /pro|ultra/i.test(id);
+      return {
+        id,
+        label: m.displayName ? `${m.displayName} (${id})` : id,
+        tier: isPro ? 'pro' : 'flash'
+      };
+    })
+    .sort((a, b) => scoreModelPriority(b.id, 'pro') - scoreModelPriority(a.id, 'pro'));
+
+  cachedLiveModels = models;
+  cachedKeySignature = apiKey.slice(-8);
+  return models.length > 0 ? models : CURATED_GEMINI_MODELS;
+}
+
+export async function testGeminiConnection(apiKey, modelId) {
+  const models = await fetchAvailableGeminiModels(apiKey);
+  const candidate = modelId || models[0]?.id || DEFAULT_CHAT_MODEL;
+
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+    candidate
+  )}:generateContent?key=${encodeURIComponent(apiKey)}`;
+
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      contents: [{ role: 'user', parts: [{ text: '「OK」とだけ返答してください。' }] }],
+      generationConfig: { maxOutputTokens: 16 }
+    })
+  });
+
+  if (!res.ok) {
+    const errText = await res.text();
+    return {
+      ok: false,
+      models,
+      testedModel: candidate,
+      error: `HTTP ${res.status}: ${errText.slice(0, 140)}`
+    };
+  }
+
+  return {
+    ok: true,
+    models,
+    testedModel: candidate
+  };
+}
+
+async function getFallbackCandidates(apiKey, primaryModel, preferTier) {
+  let pool = [];
+  if (cachedLiveModels && cachedKeySignature === apiKey.slice(-8)) {
+    pool = cachedLiveModels;
+  } else {
+    try {
+      pool = await fetchAvailableGeminiModels(apiKey);
+    } catch {
+      pool = CURATED_GEMINI_MODELS;
+    }
+  }
+
+  const sorted = [...pool]
+    .sort((a, b) => scoreModelPriority(b.id, preferTier) - scoreModelPriority(a.id, preferTier))
+    .map((m) => m.id);
+
+  const unique = [];
+  if (primaryModel) unique.push(primaryModel);
+  for (const id of sorted) {
+    if (!unique.includes(id)) unique.push(id);
+  }
+  for (const m of CURATED_GEMINI_MODELS) {
+    if (!unique.includes(m.id)) unique.push(m.id);
+  }
+  return unique.slice(0, 5);
+}
+
+async function callGenerateContentWithFallback({
+  apiKey,
+  primaryModel,
+  preferTier = 'pro',
+  autoFallback = true,
+  highAccuracy = true,
+  bodyBuilder
+}) {
+  const candidates = autoFallback
+    ? await getFallbackCandidates(apiKey, primaryModel, preferTier)
+    : [primaryModel];
+
+  let lastError = null;
+
+  for (let i = 0; i < candidates.length; i++) {
+    const modelId = candidates[i];
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+      modelId
+    )}:generateContent?key=${encodeURIComponent(apiKey)}`;
+
+    const attemptCall = async (useThinking) => {
+      const payload = bodyBuilder({ modelId, useThinking });
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      return res;
+    };
+
+    // Enable thinking config on 2.5+ / 3.x models when highAccuracy is ON
+    const supportsThinking = highAccuracy && /gemini-(2\.5|3)/i.test(modelId);
+    let res = await attemptCall(supportsThinking);
+
+    // If thinkingConfig causes a 400 on a specific model variant, immediately retry without it
+    if (res.status === 400 && supportsThinking) {
+      res = await attemptCall(false);
+    }
+
+    if (res.ok) {
+      const data = await res.json();
+      const raw = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+      if (!raw) {
+        lastError = new Error(`${modelId} からの応答が空でした。`);
+        continue;
+      }
+      const cleaned = raw.replace(/^```json\s*/i, '').replace(/```$/i, '').trim();
+      return {
+        parsed: JSON.parse(cleaned),
+        usedModel: modelId,
+        fallbackFrom: modelId !== primaryModel ? primaryModel : null
+      };
+    }
+
+    const errText = await res.text();
+    lastError = new Error(`モデル ${modelId} エラー (${res.status}): ${errText.slice(0, 140)}`);
+
+    // Only auto-fallback on 404 (not found / unavailable), 429 (quota), or 503 (overloaded)
+    if (!autoFallback || ![404, 429, 503, 500].includes(res.status)) {
+      throw lastError;
+    }
+  }
+
+  throw lastError || new Error('利用可能な Gemini モデルが見つかりませんでした。');
 }
 
 function buildSystemInstruction(subject, question) {
@@ -45,7 +262,9 @@ function buildSystemInstruction(subject, question) {
 
 export async function askShotaWithGemini({
   apiKey,
-  model = DEFAULT_MODEL,
+  model = DEFAULT_CHAT_MODEL,
+  autoFallback = true,
+  highAccuracy = true,
   subject,
   question,
   history,
@@ -97,43 +316,31 @@ export async function askShotaWithGemini({
     }`
   });
 
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-    model
-  )}:generateContent?key=${encodeURIComponent(apiKey)}`;
-
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
+  return callGenerateContentWithFallback({
+    apiKey,
+    primaryModel: model,
+    preferTier: 'flash',
+    autoFallback,
+    highAccuracy,
+    bodyBuilder: ({ useThinking }) => ({
       systemInstruction: {
         parts: [{ text: buildSystemInstruction(subject, question) }]
       },
       contents: [{ role: 'user', parts }],
       generationConfig: {
         temperature: 0.7,
-        responseMimeType: 'application/json'
+        responseMimeType: 'application/json',
+        ...(useThinking ? { thinkingConfig: { thinkingBudget: 1024 } } : {})
       }
     })
   });
-
-  if (!res.ok) {
-    const errText = await res.text();
-    throw new Error(`Gemini API エラー (${res.status}): ${errText.slice(0, 140)}`);
-  }
-
-  const data = await res.json();
-  const raw = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-  if (!raw) {
-    throw new Error('Gemini からの応答が空でした。');
-  }
-
-  const cleaned = raw.replace(/^```json\s*/i, '').replace(/```$/i, '').trim();
-  return JSON.parse(cleaned);
 }
 
 export async function analyzeImportedSapixPage({
   apiKey,
-  model = DEFAULT_MODEL,
+  model = DEFAULT_OCR_MODEL,
+  autoFallback = true,
+  highAccuracy = true,
   problemImage,
   answerImage,
   subjectName,
@@ -184,29 +391,19 @@ export async function analyzeImportedSapixPage({
 }`
   });
 
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-    model
-  )}:generateContent?key=${encodeURIComponent(apiKey)}`;
-
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
+  return callGenerateContentWithFallback({
+    apiKey,
+    primaryModel: model,
+    preferTier: 'pro',
+    autoFallback,
+    highAccuracy,
+    bodyBuilder: ({ useThinking }) => ({
       contents: [{ role: 'user', parts }],
       generationConfig: {
-        temperature: 0.4,
-        responseMimeType: 'application/json'
+        temperature: 0.35,
+        responseMimeType: 'application/json',
+        ...(useThinking ? { thinkingConfig: { thinkingBudget: 2048 } } : {})
       }
     })
   });
-
-  if (!res.ok) {
-    const errText = await res.text();
-    throw new Error(`プリント読み取りエラー (${res.status}): ${errText.slice(0, 120)}`);
-  }
-
-  const data = await res.json();
-  const raw = data?.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
-  const cleaned = raw.replace(/^```json\s*/i, '').replace(/```$/i, '').trim();
-  return JSON.parse(cleaned);
 }

@@ -1,7 +1,13 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Settings, Mic, Lightbulb, Send, CheckCircle2, KeyRound } from 'lucide-react';
+import { Settings, Mic, Lightbulb, Send, CheckCircle2, KeyRound, ChevronDown } from 'lucide-react';
 import { INITIAL_SUBJECTS, INITIAL_REVIEW_ITEMS, SUBJECT_LIST } from './data/sapix4th';
-import { askShotaWithGemini } from './services/gemini';
+import {
+  askShotaWithGemini,
+  CURATED_GEMINI_MODELS,
+  DEFAULT_CHAT_MODEL,
+  DEFAULT_OCR_MODEL,
+  fetchAvailableGeminiModels
+} from './services/gemini';
 import {
   startAudioRecording,
   createJapaneseRecognizer,
@@ -18,7 +24,10 @@ import ParentReport from './components/ParentReport';
 
 const STORAGE_KEYS = {
   apiKey: 'oshiete_gemini_api_key',
-  model: 'oshiete_gemini_model',
+  ocrModel: 'oshiete_gemini_ocr_model_v2',
+  chatModel: 'oshiete_gemini_chat_model_v2',
+  autoFallback: 'oshiete_auto_fallback_v2',
+  highAccuracy: 'oshiete_high_accuracy_v2',
   tts: 'oshiete_tts_enabled',
   reviews: 'oshiete_review_items_v1',
   dailyDone: 'oshiete_daily_done_v1'
@@ -41,15 +50,20 @@ export default function App() {
     return Number.isFinite(saved) && saved > 0 ? saved : 2;
   });
 
-  // Settings
+  // Settings & Dynamic Models
   const [apiKey, setApiKey] = useState(() => localStorage.getItem(STORAGE_KEYS.apiKey) || '');
-  const [model, setModel] = useState(() => localStorage.getItem(STORAGE_KEYS.model) || 'gemini-2.5-flash');
+  const [ocrModel, setOcrModel] = useState(() => localStorage.getItem(STORAGE_KEYS.ocrModel) || DEFAULT_OCR_MODEL);
+  const [chatModel, setChatModel] = useState(() => localStorage.getItem(STORAGE_KEYS.chatModel) || DEFAULT_CHAT_MODEL);
+  const [availableModels, setAvailableModels] = useState(CURATED_GEMINI_MODELS);
+  const [autoFallback, setAutoFallback] = useState(() => localStorage.getItem(STORAGE_KEYS.autoFallback) !== 'false');
+  const [highAccuracy, setHighAccuracy] = useState(() => localStorage.getItem(STORAGE_KEYS.highAccuracy) !== 'false');
   const [ttsEnabled, setTtsEnabled] = useState(() => localStorage.getItem(STORAGE_KEYS.tts) !== 'false');
 
-  // Modals
+  // Modals & Quick Model Popover
   const [importOpen, setImportOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [sketchOpen, setSketchOpen] = useState(false);
+  const [quickModelOpen, setQuickModelOpen] = useState(false);
 
   // Active Subject & Question
   const subject = subjects[currentSubjectId];
@@ -62,18 +76,18 @@ export default function App() {
   const [moodText, setMoodText] = useState('「うーん、ここむずかしいよ〜」');
   const [step, setStep] = useState(1);
   const [stars, setStars] = useState(1);
-  const [hintLevel, setHintLevel] = useState(0); // 0 = hidden, 1..3 = progressive levels
+  const [hintLevel, setHintLevel] = useState(0);
   const [dynamicHints, setDynamicHints] = useState(INITIAL_SUBJECTS.math.questions[0].hints);
   const [lastParentSummary, setLastParentSummary] = useState('');
   const [lastAudioObjectUrl, setLastAudioObjectUrl] = useState(null);
   const [inputText, setInputText] = useState('');
   const [aiThinking, setAiThinking] = useState(false);
 
-  // Sketchpad State (persisted per session while working on current question)
+  // Sketchpad State
   const [sketchStrokes, setSketchStrokes] = useState([]);
   const [savedSketchUrl, setSavedSketchUrl] = useState(null);
 
-  // Voice recording state (MediaRecorder + Web Speech fallback)
+  // Voice recording state
   const [isRecording, setIsRecording] = useState(false);
   const [recordingSeconds, setRecordingSeconds] = useState(0);
   const [liveTranscript, setLiveTranscript] = useState('');
@@ -89,8 +103,26 @@ export default function App() {
   const showToast = (msg) => {
     setToast(msg);
     clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = setTimeout(() => setToast(''), 3000);
+    toastTimerRef.current = setTimeout(() => setToast(''), 3400);
   };
+
+  // Auto-fetch live available Gemini models whenever apiKey changes
+  useEffect(() => {
+    if (!apiKey) return;
+    let cancelled = false;
+    fetchAvailableGeminiModels(apiKey)
+      .then((models) => {
+        if (!cancelled && models.length > 0) {
+          setAvailableModels(models);
+        }
+      })
+      .catch(() => {
+        // Silent background fallback to curated list
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [apiKey]);
 
   useEffect(() => {
     try {
@@ -107,6 +139,16 @@ export default function App() {
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages, aiThinking]);
+
+  const updateOcrModel = (m) => {
+    setOcrModel(m);
+    localStorage.setItem(STORAGE_KEYS.ocrModel, m);
+  };
+
+  const updateChatModel = (m) => {
+    setChatModel(m);
+    localStorage.setItem(STORAGE_KEYS.chatModel, m);
+  };
 
   const resetSessionForQuestion = (q) => {
     setMessages([{ role: 'ai', text: q.opener }]);
@@ -170,9 +212,11 @@ export default function App() {
 
     try {
       if (apiKey) {
-        const res = await askShotaWithGemini({
+        const result = await askShotaWithGemini({
           apiKey,
-          model,
+          model: chatModel,
+          autoFallback,
+          highAccuracy,
           subject,
           question: activeQuestion,
           history: historySnapshot,
@@ -181,7 +225,12 @@ export default function App() {
           sketchDataUrl
         });
 
-        // Replace placeholder with Gemini's exact Japanese audio transcript if present
+        const res = result.parsed;
+        if (result.fallbackFrom) {
+          updateChatModel(result.usedModel);
+          showToast(`✨ 会話モデルを自動で ${result.usedModel} に切り替えました！`);
+        }
+
         if (res.userTranscript && res.userTranscript.trim()) {
           setMessages((prev) =>
             prev.map((m) =>
@@ -211,7 +260,6 @@ export default function App() {
         }
         speakJapanese(res.reply, ttsEnabled);
       } else {
-        // Demo mode fallback
         await new Promise((r) => setTimeout(r, 380));
         if (sketchDataUrl && !trimmed && !audioDataUrl) {
           setMood('thinking');
@@ -240,7 +288,6 @@ export default function App() {
             }
           ];
 
-          // If voice was recorded in demo mode without live transcript, show friendly demo text
           if (!trimmed && audioDataUrl) {
             const fallbackText = demoReplies[Math.min(step - 1, demoReplies.length - 1)];
             setMessages((prev) =>
@@ -268,7 +315,7 @@ export default function App() {
         ...prev,
         {
           role: 'ai',
-          text: 'ごめんね、通信がうまくいかなかったみたい。APIキーを確認するか、もう一回おしえて！'
+          text: 'ごめんね、AIモデルとの通信がうまくいかなかったみたい。右上の設定から「Key診断＆取得」を押してモデルを確認してみてね！'
         }
       ]);
     } finally {
@@ -276,7 +323,7 @@ export default function App() {
     }
   };
 
-  // ==================== FIXED ROCK-SOLID IPAD VOICE RECORDING ====================
+  // ==================== VOICE RECORDING ====================
   const handleStartVoice = async () => {
     if (isRecording || aiThinking) return;
     setIsRecording(true);
@@ -288,7 +335,6 @@ export default function App() {
       setRecordingSeconds((s) => s + 1);
     }, 1000);
 
-    // 1. Prefer real MediaRecorder audio capture (rock-solid on iPad Safari, sent directly to Gemini)
     try {
       mediaRecorderRef.current = await startAudioRecording();
     } catch {
@@ -298,7 +344,6 @@ export default function App() {
       }
     }
 
-    // 2. Also run Web Speech API in demo mode (or for live preview when supported)
     if (!apiKey && isSpeechRecognitionSupported()) {
       const rec = createJapaneseRecognizer({
         onInterim: (txt) => setLiveTranscript(txt)
@@ -339,12 +384,9 @@ export default function App() {
     setLiveTranscript('');
 
     const sketchToSend = overrideSketchUrl || savedSketchUrl || null;
-
-    // Close full-screen modal if user finished speaking there
     if (sketchOpen) setSketchOpen(false);
 
     if (apiKey && audioDataUrl) {
-      // Best path: send real iPad audio directly to Gemini 2.5 Flash!
       await sendExplanation({ audioDataUrl, audioObjectUrl, sketchDataUrl: sketchToSend });
       return;
     }
@@ -354,7 +396,6 @@ export default function App() {
       return;
     }
 
-    // Guaranteed fallback so pressing 「話しおわり」 ALWAYS responds!
     const demoReplies = activeQuestion.demoReplies || ['まず大事な条件を整理して考えるんだよ！'];
     const fallback = demoReplies[Math.min(step - 1, demoReplies.length - 1)];
     if (apiKey && !audioDataUrl) {
@@ -445,14 +486,27 @@ export default function App() {
     showToast(`✨ ${code} を${parsedQuestions.length}問に分けて大きく表示したよ！`);
   };
 
-  const handleSaveSettings = ({ apiKey: k, model: m, ttsEnabled: t }) => {
+  const handleSaveSettings = ({
+    apiKey: k,
+    ocrModel: om,
+    chatModel: cm,
+    autoFallback: af,
+    highAccuracy: ha,
+    ttsEnabled: t
+  }) => {
     setApiKey(k);
-    setModel(m);
+    setOcrModel(om);
+    setChatModel(cm);
+    setAutoFallback(af);
+    setHighAccuracy(ha);
     setTtsEnabled(t);
     localStorage.setItem(STORAGE_KEYS.apiKey, k);
-    localStorage.setItem(STORAGE_KEYS.model, m);
+    localStorage.setItem(STORAGE_KEYS.ocrModel, om);
+    localStorage.setItem(STORAGE_KEYS.chatModel, cm);
+    localStorage.setItem(STORAGE_KEYS.autoFallback, String(af));
+    localStorage.setItem(STORAGE_KEYS.highAccuracy, String(ha));
     localStorage.setItem(STORAGE_KEYS.tts, String(t));
-    showToast(k ? '✨ Gemini 真AIモードを有効にしました！' : '⚙️ 設定を保存しました（デモモード）');
+    showToast(k ? `✨ 保存しました（読取: ${om}）` : '⚙️ 設定を保存しました（デモモード）');
   };
 
   const handleResetDemo = () => {
@@ -472,7 +526,7 @@ export default function App() {
     <div className="min-h-screen bg-playful text-slate-800">
       <div className="max-w-7xl mx-auto p-3 sm:p-4 space-y-3.5">
         {/* Top iPad Navigation Bar */}
-        <header className="bg-white border-2 border-sky-200 rounded-3xl px-3.5 sm:px-5 py-2.5 flex flex-wrap items-center justify-between gap-3 card-cute">
+        <header className="relative bg-white border-2 border-sky-200 rounded-3xl px-3.5 sm:px-5 py-2.5 flex flex-wrap items-center justify-between gap-3 card-cute">
           <div className="flex items-center gap-3 min-w-0">
             <div
               className="w-11 h-11 rounded-2xl flex items-center justify-center shrink-0 shadow-sm border-b-4"
@@ -489,22 +543,92 @@ export default function App() {
                 >
                   小4・SAPIX
                 </span>
-                {/* Prominent AI Mode Pill */}
+
+                {/* Quick Model Switcher Pill */}
                 <button
                   type="button"
-                  onClick={() => setSettingsOpen(true)}
+                  onClick={() => (apiKey ? setQuickModelOpen((v) => !v) : setSettingsOpen(true))}
                   className={`text-xs px-2.5 py-0.5 rounded-full font-extrabold border flex items-center gap-1 transition ${
                     apiKey
-                      ? 'bg-emerald-50 border-emerald-300 text-emerald-700'
+                      ? 'bg-emerald-50 border-emerald-300 text-emerald-700 hover:bg-emerald-100'
                       : 'bg-amber-50 border-amber-300 text-amber-800 hover:bg-amber-100'
                   }`}
                 >
                   <KeyRound className="w-3 h-3" />
-                  {apiKey ? 'Gemini 真AI' : 'デモ中・API設定'}
+                  <span>{apiKey ? ocrModel.replace('-preview', '') : 'デモ中・API設定'}</span>
+                  {apiKey && <ChevronDown className="w-3 h-3" />}
                 </button>
               </div>
             </div>
           </div>
+
+          {/* Quick Model Popover */}
+          {quickModelOpen && apiKey && (
+            <div className="absolute left-4 top-16 z-40 w-80 max-w-[92vw] bg-white border-2 border-sky-300 rounded-2xl p-3.5 shadow-xl space-y-2.5 text-xs">
+              <div className="flex items-center justify-between font-extrabold text-slate-800">
+                <span>⚡ モデルをクイック切替</span>
+                <button
+                  type="button"
+                  onClick={() => setQuickModelOpen(false)}
+                  className="text-slate-400 hover:text-slate-700"
+                >
+                  ✕
+                </button>
+              </div>
+              <label className="block space-y-1">
+                <span className="font-bold text-sky-700">📸 プリント読取（OCR・高階）</span>
+                <select
+                  value={ocrModel}
+                  onChange={(e) => {
+                    updateOcrModel(e.target.value);
+                    showToast(`📸 読取モデルを ${e.target.value} に変更しました`);
+                  }}
+                  className="w-full px-2.5 py-1.5 rounded-xl bg-slate-50 border border-slate-200 font-bold text-slate-800"
+                >
+                  {!availableModels.some((m) => m.id === ocrModel) && (
+                    <option value={ocrModel}>{ocrModel}</option>
+                  )}
+                  {availableModels.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.tier === 'pro' ? '⭐ ' : '⚡ '}
+                      {m.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="block space-y-1">
+                <span className="font-bold text-indigo-700">💬 しょうた会話（高速）</span>
+                <select
+                  value={chatModel}
+                  onChange={(e) => {
+                    updateChatModel(e.target.value);
+                    showToast(`💬 会話モデルを ${e.target.value} に変更しました`);
+                  }}
+                  className="w-full px-2.5 py-1.5 rounded-xl bg-slate-50 border border-slate-200 font-bold text-slate-800"
+                >
+                  {!availableModels.some((m) => m.id === chatModel) && (
+                    <option value={chatModel}>{chatModel}</option>
+                  )}
+                  {availableModels.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.tier === 'pro' ? '⭐ ' : '⚡ '}
+                      {m.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <button
+                type="button"
+                onClick={() => {
+                  setQuickModelOpen(false);
+                  setSettingsOpen(true);
+                }}
+                className="w-full py-1.5 rounded-xl bg-sky-50 border border-sky-200 text-sky-700 font-extrabold"
+              >
+                詳細設定・Key診断をひらく →
+              </button>
+            </div>
+          )}
 
           {/* 3-Tab Switcher */}
           <nav className="flex items-center bg-slate-100 border-2 border-slate-200 rounded-2xl p-1 gap-1 overflow-x-auto no-scrollbar max-w-full">
@@ -570,7 +694,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => setSettingsOpen(true)}
-              title="AI・音声設定"
+              title="AI・モデル設定"
               className="btn-pop w-10 h-10 rounded-2xl bg-slate-100 border-2 border-slate-200 flex items-center justify-center text-slate-600 hover:bg-slate-200/70"
             >
               <Settings className="w-4 h-4" />
@@ -621,7 +745,7 @@ export default function App() {
               </div>
             </div>
 
-            {/* Clean Split-Screen: Left = Readable Problem + Sketch Launcher, Right = Shota */}
+            {/* Split-Screen Workspace */}
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-3.5 items-stretch">
               <div className="lg:col-span-7 min-w-0">
                 <ProblemReader
@@ -888,17 +1012,27 @@ export default function App() {
         onClose={() => setImportOpen(false)}
         onImport={handleImportMaterial}
         apiKey={apiKey}
-        model={model}
+        ocrModel={ocrModel}
+        availableModels={availableModels}
+        autoFallback={autoFallback}
+        highAccuracy={highAccuracy}
+        onOcrModelChange={updateOcrModel}
         onOpenSettings={() => setSettingsOpen(true)}
+        onToast={showToast}
       />
 
       <SettingsModal
         open={settingsOpen}
         onClose={() => setSettingsOpen(false)}
         apiKey={apiKey}
-        model={model}
+        ocrModel={ocrModel}
+        chatModel={chatModel}
+        availableModels={availableModels}
+        autoFallback={autoFallback}
+        highAccuracy={highAccuracy}
         ttsEnabled={ttsEnabled}
         onSave={handleSaveSettings}
+        onModelsUpdated={setAvailableModels}
         onResetDemo={handleResetDemo}
       />
 

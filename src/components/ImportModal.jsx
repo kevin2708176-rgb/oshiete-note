@@ -1,17 +1,21 @@
 import React, { useState } from 'react';
-import { X, Camera, FileImage, Sparkles, KeyRound } from 'lucide-react';
-import { analyzeImportedSapixPage } from '../services/gemini';
+import { X, Camera, FileImage, Sparkles, KeyRound, Image as ImageIcon } from 'lucide-react';
+import { analyzeImportedSapixPage, CURATED_GEMINI_MODELS } from '../services/gemini';
+import { optimizeImageFileToJpeg } from '../services/imageUtils';
 
-function readFileAsDataUrl(file) {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(reader.result);
-    reader.onerror = reject;
-    reader.readAsDataURL(file);
-  });
-}
-
-export default function ImportModal({ open, onClose, onImport, apiKey, model, onOpenSettings }) {
+export default function ImportModal({
+  open,
+  onClose,
+  onImport,
+  apiKey,
+  ocrModel,
+  availableModels,
+  autoFallback,
+  highAccuracy,
+  onOcrModelChange,
+  onOpenSettings,
+  onToast
+}) {
   const [mode, setMode] = useState('camera');
   const [subject, setSubject] = useState('math');
   const [code, setCode] = useState('41B-15');
@@ -20,23 +24,28 @@ export default function ImportModal({ open, onClose, onImport, apiKey, model, on
   const [aFileName, setAFileName] = useState('');
   const [qDataUrl, setQDataUrl] = useState(null);
   const [aDataUrl, setADataUrl] = useState(null);
+  const [optimizing, setOptimizing] = useState(false);
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
 
   if (!open) return null;
 
   const subjectLabels = { math: '算数', japanese: '国語', science: '理科', social: '社会' };
+  const modelList = availableModels?.length ? availableModels : CURATED_GEMINI_MODELS;
 
   const handleQuestionFile = async (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
     setErrorMsg('');
     setQFileName(file.name);
-    if (file.type.startsWith('image/')) {
-      const url = await readFileAsDataUrl(file);
-      setQDataUrl(url);
-    } else {
-      setQDataUrl(null);
+    setOptimizing(true);
+    try {
+      const res = await optimizeImageFileToJpeg(file, 1600, 0.86);
+      setQDataUrl(res.dataUrl);
+    } catch {
+      setErrorMsg('画像の読み込みに失敗しました。別の写真をお試しください。');
+    } finally {
+      setOptimizing(false);
     }
   };
 
@@ -44,12 +53,44 @@ export default function ImportModal({ open, onClose, onImport, apiKey, model, on
     const file = e.target.files?.[0];
     if (!file) return;
     setAFileName(file.name);
-    if (file.type.startsWith('image/')) {
-      const url = await readFileAsDataUrl(file);
-      setADataUrl(url);
-    } else {
-      setADataUrl(null);
+    try {
+      const res = await optimizeImageFileToJpeg(file, 1600, 0.84);
+      setADataUrl(res.dataUrl);
+    } catch {
+      // ignore
     }
+  };
+
+  const handleStartWithOriginalOnly = () => {
+    const fallbackPage = {
+      detectedCode: code.trim() || '41B-15',
+      questions: [
+        {
+          label: '写真問題',
+          title: `${code.trim() || '41B-15'} とりこんだプリント`,
+          formattedHtml:
+            '下の <mark>「元のプリント写真を見る」</mark> をひらいて問題を見ながら、しょうたに自分の言葉で説明してみよう！',
+          questionHtml: '手書きノートを全画面でひらいて図をかきながら説明もできるよ！',
+          conditions: ['原図のまま学習モード'],
+          plainText: '添付されたSAPIXプリントの写真を見て学習します。',
+          opener: `ねえ、${code.trim() || '41B-15'}のこの問題、どうやって考えたらいいの？図をかきながら教えて！`,
+          hints: [
+            '【レベル1・考え方の入り口】問題に出てくる大事な数字や言葉に印をつけてみよう！',
+            '【レベル2・かく図とキーワード】手書きノートを全画面でひらいて、線分図や表に整理してみよう！',
+            '【レベル3・最初の一言】「まず最初にわかることは…」から話し始めてみよう！'
+          ]
+        }
+      ]
+    };
+    onImport({
+      subject,
+      code: code.trim() || '41B-15',
+      noEquation,
+      originalImage: qDataUrl,
+      answerImage: aDataUrl,
+      parsedPage: fallbackPage
+    });
+    onClose();
   };
 
   const handleConfirm = async () => {
@@ -59,22 +100,28 @@ export default function ImportModal({ open, onClose, onImport, apiKey, model, on
 
     if (apiKey && qDataUrl) {
       try {
-        parsedPage = await analyzeImportedSapixPage({
+        const result = await analyzeImportedSapixPage({
           apiKey,
-          model,
+          model: ocrModel,
+          autoFallback,
+          highAccuracy,
           problemImage: qDataUrl,
           answerImage: aDataUrl,
           subjectName: subjectLabels[subject],
           code: code.trim() || '41B-15'
         });
+        parsedPage = result.parsed;
+        if (result.fallbackFrom) {
+          onOcrModelChange(result.usedModel);
+          onToast(`✨ モデルを自動で ${result.usedModel} に切り替えて読み取りました！`);
+        }
       } catch (err) {
         setLoading(false);
-        setErrorMsg(`Gemini 読み取りに失敗しました：${err.message}`);
+        setErrorMsg(err.message);
         return;
       }
     } else if (!apiKey && qDataUrl) {
-      // Demo fallback showing multi-question auto-split formatting
-      await new Promise((r) => setTimeout(r, 450));
+      await new Promise((r) => setTimeout(r, 420));
       parsedPage = {
         detectedCode: code.trim() || '41B-15',
         questions: [
@@ -130,7 +177,7 @@ export default function ImportModal({ open, onClose, onImport, apiKey, model, on
         <div className="flex items-center justify-between border-b-2 border-dashed border-slate-200 pb-3">
           <div>
             <h3 className="text-sm sm:text-base font-extrabold text-slate-800">📷 SAPIX B4プリントを撮影＆自動レイアウト</h3>
-            <p className="text-xs text-slate-500">ページ全体を撮るだけで、Geminiが「問1・問2…」に分けて大きく見やすく整えます</p>
+            <p className="text-xs text-slate-500">iPad写真を自動でJPEG最適化し、Geminiが「問1・問2…」に大きく整えます</p>
           </div>
           <button
             type="button"
@@ -141,10 +188,40 @@ export default function ImportModal({ open, onClose, onImport, apiKey, model, on
           </button>
         </div>
 
-        {/* Prominent API Key Status Banner */}
+        {/* Prominent API Key Status + Quick Model Selector */}
         {apiKey ? (
-          <div className="px-3.5 py-2 rounded-2xl bg-emerald-50 border-2 border-emerald-200 text-xs font-extrabold text-emerald-700 flex items-center justify-between">
-            <span>✨ Gemini 真AIモード有効（写真の文字認識・自動分割OK）</span>
+          <div className="p-3 rounded-2xl bg-emerald-50 border-2 border-emerald-200 text-xs space-y-2">
+            <div className="font-extrabold text-emerald-700 flex items-center justify-between">
+              <span>✨ Gemini 真AIモード（自動フォールバック {autoFallback ? 'ON' : 'OFF'}）</span>
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  onOpenSettings();
+                }}
+                className="underline text-emerald-700 font-bold"
+              >
+                一覧を更新
+              </button>
+            </div>
+            <label className="flex items-center gap-2">
+              <span className="font-bold text-slate-600 shrink-0">読取モデル：</span>
+              <select
+                value={ocrModel}
+                onChange={(e) => onOcrModelChange(e.target.value)}
+                className="flex-1 min-w-0 px-2.5 py-1.5 rounded-xl bg-white border border-emerald-300 font-bold text-slate-800"
+              >
+                {!modelList.some((m) => m.id === ocrModel) && (
+                  <option value={ocrModel}>{ocrModel}</option>
+                )}
+                {modelList.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.tier === 'pro' ? '⭐ ' : '⚡ '}
+                    {m.label}
+                  </option>
+                ))}
+              </select>
+            </label>
           </div>
         ) : (
           <div className="px-3.5 py-2.5 rounded-2xl bg-amber-50 border-2 border-amber-300 text-xs flex flex-wrap items-center justify-between gap-2">
@@ -195,10 +272,10 @@ export default function ImportModal({ open, onClose, onImport, apiKey, model, on
             <div className="font-extrabold flex items-center justify-between text-slate-800">
               <span>① 問題ページ（必須）</span>
               <span className={qFileName ? 'text-emerald-600' : 'text-slate-400'}>
-                {qFileName ? `✓ ${qFileName.slice(0, 12)}` : '未選択'}
+                {optimizing ? '最適化中…' : qFileName ? '✓ JPEG最適化済' : '未選択'}
               </span>
             </div>
-            <p className="text-slate-500">B4プリント全体でも1問だけでもOK！自動で大きく再レイアウトします。</p>
+            <p className="text-slate-500">B4全体でも1問だけでもOK！HEIC/大画像も自動で軽くて鮮明に変換します。</p>
             <label className="btn-pop block text-center py-2 px-3 rounded-xl bg-white border-2 border-sky-200 font-extrabold text-sky-700 cursor-pointer hover:bg-sky-50">
               <span>{mode === 'camera' ? '📷 カメラで撮影する' : '📄 写真を選ぶ'}</span>
               <input
@@ -268,9 +345,32 @@ export default function ImportModal({ open, onClose, onImport, apiKey, model, on
           </label>
         </div>
 
+        {/* Error Banner + Fallback "Start with Original Photo" */}
         {errorMsg && (
-          <div className="p-3 rounded-2xl bg-rose-50 border-2 border-rose-200 text-xs font-bold text-rose-700">
-            ⚠️ {errorMsg}
+          <div className="p-3.5 rounded-2xl bg-rose-50 border-2 border-rose-200 text-xs space-y-2.5">
+            <div className="font-bold text-rose-700 leading-relaxed">⚠️ 読み取りエラー：{errorMsg}</div>
+            <div className="flex flex-wrap items-center gap-2">
+              {qDataUrl && (
+                <button
+                  type="button"
+                  onClick={handleStartWithOriginalOnly}
+                  className="btn-pop px-3 py-1.5 rounded-xl bg-sky-600 text-white font-extrabold flex items-center gap-1"
+                >
+                  <ImageIcon className="w-3.5 h-3.5" />
+                  元の写真のまま学習をはじめる
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  onOpenSettings();
+                }}
+                className="px-3 py-1.5 rounded-xl bg-white border border-rose-300 text-rose-700 font-extrabold"
+              >
+                設定でKey診断＆モデル変更
+              </button>
+            </div>
           </div>
         )}
 
@@ -284,13 +384,13 @@ export default function ImportModal({ open, onClose, onImport, apiKey, model, on
           </button>
           <button
             type="button"
-            disabled={loading}
+            disabled={loading || optimizing}
             onClick={handleConfirm}
             className="btn-pop px-4 py-2 rounded-2xl text-white text-xs font-extrabold border-b-4 flex items-center gap-1.5 disabled:opacity-60"
             style={{ background: 'linear-gradient(135deg,#6366f1,#8b5cf6)', borderColor: '#4f46e5' }}
           >
             <Sparkles className="w-3.5 h-3.5" />
-            {loading ? 'Geminiが問題を読み取り・再レイアウト中…' : '読み取って大きく表示する！'}
+            {loading ? `${ocrModel} で読み取り中…` : '読み取って大きく表示する！'}
           </button>
         </div>
       </div>
