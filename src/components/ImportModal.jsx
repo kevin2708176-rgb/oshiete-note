@@ -7,6 +7,7 @@ export default function ImportModal({
   open,
   onClose,
   onImport,
+  grade = 4,
   apiKey,
   ocrModel,
   availableModels,
@@ -18,7 +19,7 @@ export default function ImportModal({
 }) {
   const [mode, setMode] = useState('camera');
   const [subject, setSubject] = useState('math');
-  const [code, setCode] = useState('41B-15');
+  const [code, setCode] = useState(`${grade}10-15`);
   const [noEquation, setNoEquation] = useState(true);
   const [qFileName, setQFileName] = useState('');
   const [aFileName, setAFileName] = useState('');
@@ -103,12 +104,13 @@ export default function ImportModal({
         const result = await analyzeImportedSapixPage({
           apiKey,
           model: ocrModel,
+          grade,
           autoFallback,
           highAccuracy,
           problemImage: qDataUrl,
           answerImage: aDataUrl,
           subjectName: subjectLabels[subject],
-          code: code.trim() || '41B-15'
+          code: code.trim() || `${grade}10-15`
         });
         parsedPage = result.parsed;
         if (result.fallbackFrom) {
@@ -176,8 +178,12 @@ export default function ImportModal({
       <div className="bg-white border-2 border-indigo-300 rounded-3xl w-full max-w-xl p-4 sm:p-5 space-y-4 max-h-[90vh] overflow-y-auto card-cute">
         <div className="flex items-center justify-between border-b-2 border-dashed border-slate-200 pb-3">
           <div>
-            <h3 className="text-sm sm:text-base font-extrabold text-slate-800">📷 SAPIX B4プリントを撮影＆自動レイアウト</h3>
-            <p className="text-xs text-slate-500">iPad写真を自動でJPEG最適化し、Geminiが「問1・問2…」に大きく整えます</p>
+            <h3 className="text-sm sm:text-base font-extrabold text-slate-800">
+              📷 SAPIX 小{grade} B4プリントを撮影＆永久保存
+            </h3>
+            <p className="text-xs text-slate-500">
+              iPadに自動保存され、更新しても消えません。Geminiが「問1・問2…」に大きく整えます
+            </p>
           </div>
           <button
             type="button"

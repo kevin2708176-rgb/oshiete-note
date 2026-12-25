@@ -14,16 +14,28 @@ import {
   CaptionsOff,
   ArrowRight
 } from 'lucide-react';
-import { INITIAL_SUBJECTS, INITIAL_REVIEW_ITEMS, SUBJECT_LIST } from './data/sapix4th';
+import { INITIAL_REVIEW_ITEMS } from './data/sapix4th';
+import {
+  createSubjectsForGrade,
+  GRADES,
+  GRADE_UNITS,
+  SUBJECT_LIST
+} from './data/sapixGrades';
 import {
   askShotaWithGemini,
   CURATED_GEMINI_MODELS,
   DEFAULT_CHAT_MODEL,
   DEFAULT_OCR_MODEL,
   fetchAvailableGeminiModels,
+  generateSapixPracticeProblem,
   summarizeLiveConversation
 } from './services/gemini';
 import { GeminiLiveSession } from './services/geminiLive';
+import {
+  deletePrintRecord,
+  loadAllPrintRecords,
+  savePrintRecord
+} from './services/printStorage';
 import { speakJapanese } from './services/speech';
 import { NotebookMascot, ShotaAvatar, TeacherAvatar } from './components/ShotaAvatar';
 import ProblemReader from './components/ProblemReader';
@@ -35,6 +47,7 @@ import ReviewNotebook from './components/ReviewNotebook';
 import ParentReport from './components/ParentReport';
 
 const STORAGE_KEYS = {
+  grade: 'oshiete_sapix_grade_v1',
   apiKey: 'oshiete_gemini_api_key',
   ocrModel: 'oshiete_gemini_ocr_model_v2',
   chatModel: 'oshiete_gemini_chat_model_v2',
@@ -47,14 +60,22 @@ const STORAGE_KEYS = {
   dailyDone: 'oshiete_daily_done_v1'
 };
 
-function makeTeacherOpener(question) {
-  return `こんにちは！『${question.title}』ですね。まだ自信がなくても大丈夫ですよ。どのあたりで迷ったか、先生に教えてくれますか？いっしょに図をかきながら考えましょう！`;
+function makeTeacherOpener(question, grade) {
+  return `こんにちは！小${grade}の『${question.title}』ですね。まだ自信がなくても大丈夫ですよ。どのあたりで迷ったか、先生に教えてくれますか？いっしょに図をかきながら考えましょう！`;
 }
 
 export default function App() {
+  const [grade, setGrade] = useState(() => {
+    const saved = Number(localStorage.getItem(STORAGE_KEYS.grade));
+    return GRADES.includes(saved) ? saved : 4;
+  });
+
   const [tab, setTab] = useState('study');
-  const [subjects, setSubjects] = useState(INITIAL_SUBJECTS);
+  const [subjects, setSubjects] = useState(() => createSubjectsForGrade(grade));
   const [currentSubjectId, setCurrentSubjectId] = useState('math');
+  const [savedPrints, setSavedPrints] = useState([]);
+  const [generatingProblem, setGeneratingProblem] = useState(null); // null | 'variant' | 'new'
+
   const [reviewItems, setReviewItems] = useState(() => {
     try {
       const saved = localStorage.getItem(STORAGE_KEYS.reviews);
@@ -93,19 +114,17 @@ export default function App() {
   const activeQuestionIndex = subject.activeQuestionIndex || 0;
   const activeQuestion = subject.questions[activeQuestionIndex] || subject.questions[0];
 
-  // Dual Persona Mode: 'shota' (Feynman teach classmate) | 'teacher' (Learn from teacher first)
+  // Dual Persona Mode
   const [persona, setPersona] = useState('shota');
   const isTeacher = persona === 'teacher';
 
-  // Independent chat histories for Shota and Teacher!
   const [shotaMessages, setShotaMessages] = useState([
-    { role: 'ai', text: INITIAL_SUBJECTS.math.questions[0].opener }
+    { role: 'ai', text: createSubjectsForGrade(grade).math.questions[0].opener }
   ]);
   const [teacherMessages, setTeacherMessages] = useState([
-    { role: 'ai', text: makeTeacherOpener(INITIAL_SUBJECTS.math.questions[0]) }
+    { role: 'ai', text: makeTeacherOpener(createSubjectsForGrade(grade).math.questions[0], grade) }
   ]);
   const activeMessages = isTeacher ? teacherMessages : shotaMessages;
-  const setActiveMessages = isTeacher ? setTeacherMessages : setShotaMessages;
 
   // Mood & Progress State
   const [mood, setMood] = useState('confused');
@@ -114,17 +133,17 @@ export default function App() {
   const [stars, setStars] = useState(1);
   const [teacherReadyHandoff, setTeacherReadyHandoff] = useState(false);
   const [hintLevel, setHintLevel] = useState(0);
-  const [dynamicHints, setDynamicHints] = useState(INITIAL_SUBJECTS.math.questions[0].hints);
+  const [dynamicHints, setDynamicHints] = useState(() => createSubjectsForGrade(grade).math.questions[0].hints);
   const [lastParentSummary, setLastParentSummary] = useState('');
   const [inputText, setInputText] = useState('');
   const [aiThinking, setAiThinking] = useState(false);
 
-  // Sketchpad State (preserved when switching between Teacher and Shota!)
+  // Sketchpad State
   const [sketchStrokes, setSketchStrokes] = useState([]);
   const [savedSketchUrl, setSavedSketchUrl] = useState(null);
 
   // Gemini Live Full-Duplex Voice State
-  const [liveState, setLiveState] = useState('idle'); // 'idle' | 'connecting' | 'listening' | 'speaking'
+  const [liveState, setLiveState] = useState('idle');
   const [liveMuted, setLiveMuted] = useState(false);
   const [showCaptions, setShowCaptions] = useState(true);
   const [liveAudioLevel, setLiveAudioLevel] = useState(0);
@@ -144,6 +163,15 @@ export default function App() {
     clearTimeout(toastTimerRef.current);
     toastTimerRef.current = setTimeout(() => setToast(''), 3400);
   };
+
+  // Load persisted SAPIX prints from IndexedDB on startup
+  useEffect(() => {
+    loadAllPrintRecords()
+      .then((records) => {
+        setSavedPrints(records);
+      })
+      .catch(() => {});
+  }, []);
 
   useEffect(() => {
     if (!apiKey) return;
@@ -203,10 +231,10 @@ export default function App() {
     setLivePendingCaption(null);
   };
 
-  const resetSessionForQuestion = (q) => {
+  const resetSessionForQuestion = (q, targetGrade = grade) => {
     stopLiveSessionSilently();
     setShotaMessages([{ role: 'ai', text: q.opener }]);
-    setTeacherMessages([{ role: 'ai', text: makeTeacherOpener(q) }]);
+    setTeacherMessages([{ role: 'ai', text: makeTeacherOpener(q, targetGrade) }]);
     setMood(persona === 'teacher' ? 'thinking' : 'confused');
     setMoodText(persona === 'teacher' ? '「いっしょに考えようね！」' : '「うーん、ここむずかしいよ〜」');
     setStep(1);
@@ -221,6 +249,18 @@ export default function App() {
     liveTranscriptRef.current = [];
   };
 
+  const handleGradeChange = (newGrade) => {
+    const g = Number(newGrade);
+    if (!GRADES.includes(g) || g === grade) return;
+    setGrade(g);
+    localStorage.setItem(STORAGE_KEYS.grade, String(g));
+    const nextSubjects = createSubjectsForGrade(g);
+    setSubjects(nextSubjects);
+    const nextQ = nextSubjects[currentSubjectId].questions[0];
+    resetSessionForQuestion(nextQ, g);
+    showToast(`🎓 小${g}・SAPIX モードに切り替えました！`);
+  };
+
   const handleSwitchPersona = (nextPersona) => {
     if (nextPersona === persona) return;
     stopLiveSessionSilently();
@@ -231,12 +271,12 @@ export default function App() {
     );
     showToast(
       nextPersona === 'teacher'
-        ? '👩‍🏫 せんせいモードに切り替えました（いっしょに解き方を学ぼう！）'
-        : '👦 しょうたモードに切り替えました（じぶんの言葉で説明してみよう！）'
+        ? `👩‍🏫 小${grade}せんせいモードに切り替えました`
+        : `👦 小${grade}しょうたモードに切り替えました`
     );
   };
 
-  const switchSubject = (subId, customSubjects = subjects, qIdx = 0) => {
+  const switchSubject = (subId, customSubjects = subjects, qIdx = 0, targetGrade = grade) => {
     const nextSub = customSubjects[subId];
     const nextQ = nextSub.questions[qIdx] || nextSub.questions[0];
     setCurrentSubjectId(subId);
@@ -244,7 +284,7 @@ export default function App() {
       ...prev,
       [subId]: { ...nextSub, activeQuestionIndex: qIdx }
     }));
-    resetSessionForQuestion(nextQ);
+    resetSessionForQuestion(nextQ, targetGrade);
   };
 
   const handleSelectQuestion = (qIdx) => {
@@ -260,6 +300,115 @@ export default function App() {
   const handleNextHint = () => {
     const total = dynamicHints.length || 3;
     setHintLevel((lvl) => (lvl < total ? lvl + 1 : total));
+  };
+
+  // ==================== AI VARIANT & NEW PROBLEM GENERATOR ====================
+  const handleGenerateProblem = async (mode) => {
+    if (generatingProblem) return;
+    setGeneratingProblem(mode);
+
+    try {
+      if (apiKey) {
+        const units = GRADE_UNITS[grade]?.[currentSubjectId] || [];
+        const unitHint = units[Math.floor(Math.random() * units.length)] || '';
+        const result = await generateSapixPracticeProblem({
+          apiKey,
+          model: ocrModel,
+          autoFallback,
+          highAccuracy,
+          grade,
+          subject,
+          mode,
+          currentQuestion: activeQuestion,
+          unitHint
+        });
+        const q = result.parsed;
+        if (result.fallbackFrom) {
+          updateOcrModel(result.usedModel);
+        }
+        const generatedQ = {
+          label: q.label || (mode === 'variant' ? '類題' : '新問題'),
+          title: q.title || `小${grade} ${subject.name} 練習問題`,
+          meta: `小${grade} AIオリジナル｜${mode === 'variant' ? '類題チャレンジ' : '新単元チャレンジ'}`,
+          timeGuide: 'めやす：3〜4分',
+          formattedHtml: q.formattedHtml || q.plainText,
+          questionHtml: q.questionHtml || '',
+          conditions: q.conditions || [],
+          plainText: q.plainText || '',
+          opener: q.opener || `ねえ、この新しい問題もどうやって考えたらいいか教えて！`,
+          hints:
+            Array.isArray(q.hints) && q.hints.length > 0
+              ? q.hints
+              : [
+                  '【レベル1】大事な数字や言葉に印をつけてみよう！',
+                  '【レベル2】手書きノートに図をかいて整理してみよう！',
+                  '【レベル3】「まず最初にわかることは…」と話してみよう！'
+                ]
+        };
+
+        const updatedSub = {
+          ...subject,
+          code: `${grade}${currentSubjectId === 'math' ? '10' : currentSubjectId === 'japanese' ? '2B' : currentSubjectId === 'science' ? '30' : '40'}-AI`,
+          tag: mode === 'variant' ? '✨ AI類題チャレンジ' : '🎲 AI新問題',
+          originalImage: null,
+          answerImage: null,
+          activeQuestionIndex: 0,
+          questions: [generatedQ]
+        };
+        const nextSubjects = { ...subjects, [currentSubjectId]: updatedSub };
+        setSubjects(nextSubjects);
+        resetSessionForQuestion(generatedQ, grade);
+        showToast(
+          mode === 'variant'
+            ? `✨ 「${generatedQ.title}」の類題を作ったよ！`
+            : `🎲 小${grade}の新しい問題「${generatedQ.title}」を出題したよ！`
+        );
+      } else {
+        // Demo mode without API key: prompt user or cycle another grade's problem cleanly
+        await new Promise((r) => setTimeout(r, 350));
+        showToast('🔑 AIオリジナル類題・新問題の生成には Gemini APIキーが必要です（設定をひらきます）');
+        setSettingsOpen(true);
+      }
+    } catch (err) {
+      showToast(`⚠️ 問題作成エラー：${err.message}`);
+    } finally {
+      setGeneratingProblem(null);
+    }
+  };
+
+  // ==================== LOAD / DELETE PERSISTED SAPIX PRINT ====================
+  const handleLoadSavedPrint = (record) => {
+    const recGrade = record.grade || grade;
+    if (recGrade !== grade) {
+      setGrade(recGrade);
+      localStorage.setItem(STORAGE_KEYS.grade, String(recGrade));
+    }
+    const baseSubjects = createSubjectsForGrade(recGrade);
+    const subId = record.subject || 'math';
+    const updatedSub = {
+      ...baseSubjects[subId],
+      code: record.code,
+      noEquation: record.noEquation !== false,
+      originalImage: record.originalImage || null,
+      answerImage: record.answerImage || null,
+      activeQuestionIndex: 0,
+      questions: record.questions
+    };
+    const nextSubjects = { ...baseSubjects, [subId]: updatedSub };
+    setSubjects(nextSubjects);
+    setTab('study');
+    switchSubject(subId, nextSubjects, 0, recGrade);
+    showToast(`📂 保存したプリント ${record.code} をひらいたよ！`);
+  };
+
+  const handleDeleteSavedPrint = async (id) => {
+    try {
+      await deletePrintRecord(id);
+      setSavedPrints((prev) => prev.filter((p) => p.id !== id));
+      showToast('🗑 保存したプリントを削除しました');
+    } catch {
+      showToast('⚠️ 削除に失敗しました');
+    }
   };
 
   // ==================== GEMINI LIVE FULL-DUPLEX VOICE ====================
@@ -283,6 +432,7 @@ export default function App() {
       apiKey,
       voiceName: chosenVoice,
       persona: activePersona,
+      grade,
       subject,
       question: activeQuestion,
       onStateChange: (st) => {
@@ -333,8 +483,8 @@ export default function App() {
       await session.connect();
       showToast(
         activePersona === 'teacher'
-          ? `👩‍🏫 せんせいとつながったよ！わからない所を聞いてみてね`
-          : `🎙️ しょうたとつながったよ！そのまま話しかけてね`
+          ? `👩‍🏫 小${grade}せんせいとつながったよ！わからない所を聞いてみてね`
+          : `🎙️ 小${grade}しょうたとつながったよ！そのまま話しかけてね`
       );
       clearInterval(liveTimerRef.current);
       liveTimerRef.current = setInterval(() => {
@@ -374,7 +524,6 @@ export default function App() {
     const endedPersona = persona;
     stopLiveSessionSilently();
 
-    // If ending Teacher call, encourage switching to Shota (no need to force summary card)
     if (endedPersona === 'teacher') {
       setTeacherReadyHandoff(true);
       setMood('aha');
@@ -383,7 +532,6 @@ export default function App() {
       return;
     }
 
-    // Ending Shota call -> generate Feynman Summary Card!
     setSummaryOpen(true);
     setSummaryLoading(true);
     setSummaryData(null);
@@ -404,9 +552,7 @@ export default function App() {
         setStep(3);
         setMood('aha');
         setMoodText('「まとめカードできたよ！」');
-        if (parsed.stars === 3) {
-          setDailyDone((d) => d + 1);
-        }
+        if (parsed.stars === 3) setDailyDone((d) => d + 1);
       } catch (err) {
         setSummaryData({
           keyPoints: [
@@ -495,6 +641,7 @@ export default function App() {
           apiKey,
           model: chatModel,
           persona: currentPersona,
+          grade,
           autoFallback,
           highAccuracy,
           subject,
@@ -591,14 +738,15 @@ export default function App() {
     });
   };
 
-  const handleImportMaterial = ({ subject: subId, code, noEquation, originalImage, answerImage, parsedPage }) => {
+  // ==================== IMPORT & PERSIST TO INDEXEDDB ====================
+  const handleImportMaterial = async ({ subject: subId, code, noEquation, originalImage, answerImage, parsedPage }) => {
     const base = subjects[subId];
     const parsedQuestions =
       parsedPage?.questions && parsedPage.questions.length > 0
         ? parsedPage.questions.map((q, idx) => ({
             label: q.label || `問${idx + 1}`,
             title: q.title || `${code} とりこんだ問題`,
-            meta: `${code} ${q.label || `問${idx + 1}`}｜再レイアウト済`,
+            meta: `小${grade} ${code} ${q.label || `問${idx + 1}`}｜再レイアウト済`,
             timeGuide: 'めやす：3分',
             formattedHtml: q.formattedHtml || q.plainText || '',
             questionHtml: q.questionHtml || '',
@@ -616,6 +764,25 @@ export default function App() {
           }))
         : base.questions;
 
+    const record = {
+      id: 'print_' + Date.now(),
+      grade,
+      subject: subId,
+      code,
+      noEquation,
+      originalImage: originalImage || null,
+      answerImage: answerImage || null,
+      questions: parsedQuestions,
+      savedAt: Date.now()
+    };
+
+    try {
+      await savePrintRecord(record);
+      setSavedPrints((prev) => [record, ...prev]);
+    } catch {
+      // Non-fatal if IndexedDB is blocked in private browsing
+    }
+
     const updated = {
       ...subjects,
       [subId]: {
@@ -631,7 +798,7 @@ export default function App() {
     setSubjects(updated);
     setTab('study');
     switchSubject(subId, updated, 0);
-    showToast(`✨ ${code} を${parsedQuestions.length}問に分けて大きく表示したよ！`);
+    showToast(`📂 ${code} をiPadに永久保存＆${parsedQuestions.length}問に分けて表示したよ！`);
   };
 
   const handleSaveSettings = ({
@@ -665,10 +832,11 @@ export default function App() {
 
   const handleResetDemo = () => {
     stopLiveSessionSilently();
-    setSubjects(INITIAL_SUBJECTS);
+    const fresh = createSubjectsForGrade(grade);
+    setSubjects(fresh);
     setReviewItems(INITIAL_REVIEW_ITEMS);
     setDailyDone(2);
-    switchSubject('math', INITIAL_SUBJECTS, 0);
+    switchSubject('math', fresh, 0);
     showToast('🔄 デモデータを初期化しました');
   };
 
@@ -694,12 +862,21 @@ export default function App() {
             <div className="min-w-0">
               <div className="flex items-center gap-2 flex-wrap">
                 <h1 className="text-base sm:text-lg font-extrabold tracking-tight truncate">おしえて！ノート</h1>
-                <span
-                  className="text-xs px-2.5 py-0.5 rounded-full font-extrabold text-white shadow-sm shrink-0"
+
+                {/* Interactive Grade Selector Pill (小3〜小6) */}
+                <select
+                  value={grade}
+                  onChange={(e) => handleGradeChange(e.target.value)}
+                  aria-label="学年を選択"
+                  className="text-xs px-2.5 py-1 rounded-full font-extrabold text-white shadow-sm cursor-pointer focus:outline-none"
                   style={{ background: 'linear-gradient(90deg,#f97316,#f59e0b)' }}
                 >
-                  小4・SAPIX
-                </span>
+                  {GRADES.map((g) => (
+                    <option key={g} value={g} className="text-slate-800 bg-white">
+                      小{g}・SAPIX
+                    </option>
+                  ))}
+                </select>
 
                 <button
                   type="button"
@@ -728,7 +905,7 @@ export default function App() {
                 </button>
               </div>
               <label className="block space-y-1">
-                <span className="font-bold text-sky-700">📸 プリント読取（OCR・高階）</span>
+                <span className="font-bold text-sky-700">📸 プリント読取・類題作成用</span>
                 <select
                   value={ocrModel}
                   onChange={(e) => {
@@ -888,7 +1065,7 @@ export default function App() {
                     color: '#059669'
                   }}
                 >
-                  {subject.noEquation ? '✨ 解答参照ON・方程式NG' : '問題のみモード'}
+                  {subject.noEquation ? `✨ 小${grade}解法・方程式NG` : '問題のみモード'}
                 </span>
               </div>
             </div>
@@ -897,12 +1074,18 @@ export default function App() {
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-3.5 items-stretch">
               <div className="lg:col-span-7 min-w-0">
                 <ProblemReader
+                  grade={grade}
                   subject={subject}
                   activeQuestion={activeQuestion}
                   activeQuestionIndex={activeQuestionIndex}
                   onSelectQuestion={handleSelectQuestion}
                   savedSketchUrl={savedSketchUrl}
                   onOpenSketchpad={() => setSketchOpen(true)}
+                  savedPrints={savedPrints}
+                  onLoadSavedPrint={handleLoadSavedPrint}
+                  onDeleteSavedPrint={handleDeleteSavedPrint}
+                  generatingProblem={generatingProblem}
+                  onGenerateProblem={handleGenerateProblem}
                 />
               </div>
 
@@ -912,7 +1095,7 @@ export default function App() {
                   isTeacher ? 'border-teal-300' : 'border-amber-200'
                 }`}
               >
-                {/* Prominent Dual-Mode Switcher */}
+                {/* Dual-Mode Switcher */}
                 <div className="grid grid-cols-2 gap-1.5 bg-slate-100 p-1 rounded-2xl border-2 border-slate-200 text-xs">
                   <button
                     type="button"
@@ -971,7 +1154,7 @@ export default function App() {
                               : 'text-amber-800 bg-amber-100 border-amber-300'
                           }`}
                         >
-                          {isTeacher ? '小4 SAPIX指導' : '4年・となりの席'}
+                          {isTeacher ? `小${grade} SAPIX指導` : `${grade}年・となりの席`}
                         </span>
                       </div>
                       <div className="text-xs font-bold text-slate-500 truncate mt-0.5">{moodText}</div>
@@ -1323,6 +1506,7 @@ export default function App() {
         open={importOpen}
         onClose={() => setImportOpen(false)}
         onImport={handleImportMaterial}
+        grade={grade}
         apiKey={apiKey}
         ocrModel={ocrModel}
         availableModels={availableModels}

@@ -1,15 +1,34 @@
 import React, { useState } from 'react';
-import { Maximize2, ChevronDown, ChevronUp, ZoomIn, ZoomOut, Image as ImageIcon } from 'lucide-react';
+import {
+  Maximize2,
+  ChevronDown,
+  ChevronUp,
+  ZoomIn,
+  ZoomOut,
+  Image as ImageIcon,
+  FolderOpen,
+  Sparkles,
+  Dices,
+  Trash2
+} from 'lucide-react';
+import { SUBJECT_META } from '../data/sapixGrades';
 
 export default function ProblemReader({
+  grade,
   subject,
   activeQuestion,
   activeQuestionIndex,
   onSelectQuestion,
   savedSketchUrl,
-  onOpenSketchpad
+  onOpenSketchpad,
+  savedPrints = [],
+  onLoadSavedPrint,
+  onDeleteSavedPrint,
+  generatingProblem,
+  onGenerateProblem
 }) {
   const [showOriginal, setShowOriginal] = useState(false);
+  const [showLibrary, setShowLibrary] = useState(false);
   const [zoom, setZoom] = useState(1);
 
   return (
@@ -38,7 +57,101 @@ export default function ProblemReader({
         </span>
       </div>
 
-      {/* Multi-Question Switcher (when B4 page has 問1 / 問2 / 問3...) */}
+      {/* Action Strip: Saved Prints Library + AI Variant + AI New Problem */}
+      <div className="flex flex-wrap items-center gap-1.5 text-xs">
+        <button
+          type="button"
+          onClick={() => setShowLibrary((v) => !v)}
+          className={`btn-pop px-3 py-1.5 rounded-xl border-2 font-extrabold flex items-center gap-1.5 transition ${
+            showLibrary
+              ? 'bg-indigo-600 text-white border-indigo-700'
+              : 'bg-indigo-50/70 text-indigo-800 border-indigo-200 hover:bg-indigo-100/70'
+          }`}
+        >
+          <FolderOpen className="w-3.5 h-3.5" />
+          <span>保存したプリント ({savedPrints.length})</span>
+        </button>
+
+        <button
+          type="button"
+          disabled={Boolean(generatingProblem)}
+          onClick={() => onGenerateProblem('variant')}
+          className="btn-pop px-3 py-1.5 rounded-xl bg-amber-50 border-2 border-amber-300 text-amber-900 font-extrabold flex items-center gap-1 hover:bg-amber-100/80 disabled:opacity-50"
+        >
+          <Sparkles className="w-3.5 h-3.5 text-amber-600" />
+          <span>{generatingProblem === 'variant' ? '類題を作成中…' : '類題をつくる'}</span>
+        </button>
+
+        <button
+          type="button"
+          disabled={Boolean(generatingProblem)}
+          onClick={() => onGenerateProblem('new')}
+          className="btn-pop px-3 py-1.5 rounded-xl bg-sky-50 border-2 border-sky-200 text-sky-800 font-extrabold flex items-center gap-1 hover:bg-sky-100/80 disabled:opacity-50"
+        >
+          <Dices className="w-3.5 h-3.5 text-sky-600" />
+          <span>{generatingProblem === 'new' ? '新問題を作成中…' : `小${grade}の新しい問題`}</span>
+        </button>
+      </div>
+
+      {/* Saved Prints Drawer (IndexedDB Persistent Library) */}
+      {showLibrary && (
+        <div className="rounded-2xl border-2 border-indigo-200 bg-indigo-50/40 p-3 space-y-2 text-xs">
+          <div className="flex items-center justify-between font-extrabold text-indigo-900">
+            <span>📂 iPadに永久保存されたSAPIXプリント</span>
+            <button type="button" onClick={() => setShowLibrary(false)} className="text-indigo-600">
+              とじる
+            </button>
+          </div>
+
+          {savedPrints.length === 0 ? (
+            <div className="py-3 text-center text-slate-500 font-medium">
+              まだ保存されたプリントがありません。右上の「📷 教材をとりこむ」から撮影すると、ここに自動保存されます！
+            </div>
+          ) : (
+            <div className="space-y-1.5 max-h-52 overflow-y-auto pr-1">
+              {savedPrints.map((item) => {
+                const sm = SUBJECT_META[item.subject] || SUBJECT_META.math;
+                return (
+                  <div
+                    key={item.id}
+                    className="flex items-center justify-between gap-2 p-2 rounded-xl bg-white border border-indigo-200/80"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onLoadSavedPrint(item);
+                        setShowLibrary(false);
+                      }}
+                      className="flex-1 min-w-0 text-left flex items-center gap-2 hover:opacity-80"
+                    >
+                      <span
+                        className="px-2 py-0.5 rounded-lg text-white font-extrabold shrink-0"
+                        style={{ background: sm.grad }}
+                      >
+                        小{item.grade || 4} {sm.name}
+                      </span>
+                      <span className="font-mono font-extrabold text-slate-700 shrink-0">{item.code}</span>
+                      <span className="font-bold text-slate-600 truncate">
+                        {item.questions?.[0]?.title || 'とりこんだ問題'}（{item.questions?.length || 1}問）
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onDeleteSavedPrint(item.id)}
+                      title="削除"
+                      className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 shrink-0"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Multi-Question Switcher */}
       {subject.questions.length > 1 && (
         <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-1">
           <span className="text-xs font-extrabold text-slate-400 shrink-0 mr-1">ページ内の問題：</span>
@@ -67,7 +180,7 @@ export default function ProblemReader({
       <div className="rounded-2xl border-2 border-sky-200 bg-[#fbfdff] p-4 sm:p-5 space-y-4">
         <div className="text-xs font-bold text-slate-400 flex items-center justify-between">
           <span>{activeQuestion.meta || `${subject.code} ${activeQuestion.label}`}</span>
-          <span>✨ 読みやすく再レイアウト済</span>
+          <span>✨ 小{grade}向け・見やすく再レイアウト</span>
         </div>
 
         <div
