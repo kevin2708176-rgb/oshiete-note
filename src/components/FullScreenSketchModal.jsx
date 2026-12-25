@@ -4,12 +4,14 @@ import {
   Undo2,
   Trash2,
   Mic,
+  MicOff,
   Lightbulb,
   BookOpen,
   ChevronDown,
   ChevronUp,
   PenTool,
-  Send
+  Send,
+  PhoneOff
 } from 'lucide-react';
 
 const PEN_COLORS = {
@@ -28,10 +30,12 @@ export default function FullScreenSketchModal({
   hints,
   hintLevel,
   onNextHint,
-  isRecording,
-  recordingSeconds,
-  onStartVoice,
-  onStopVoiceWithSketch,
+  liveState = 'idle', // 'idle' | 'connecting' | 'listening' | 'speaking'
+  liveMuted = false,
+  onToggleLiveMute,
+  onStartLiveCall,
+  onEndLiveCall,
+  onSendSketchLive,
   onSendSketchOnly,
   onSaveSketchPreview,
   initialStrokes = [],
@@ -48,6 +52,8 @@ export default function FullScreenSketchModal({
   const strokesRef = useRef(initialStrokes);
   const currentStrokeRef = useRef(null);
   const isDrawingRef = useRef(false);
+
+  const isLiveActive = liveState !== 'idle';
 
   useEffect(() => {
     strokesRef.current = initialStrokes;
@@ -130,7 +136,6 @@ export default function FullScreenSketchModal({
   };
 
   const handlePointerDown = (e) => {
-    // Apple Pencil Palm Rejection: ignore finger/palm touch when Pencil Only mode is ON
     if (pencilOnly && e.pointerType === 'touch') return;
     e.currentTarget.setPointerCapture(e.pointerId);
     isDrawingRef.current = true;
@@ -176,16 +181,15 @@ export default function FullScreenSketchModal({
     onClose();
   };
 
-  const handleSendDrawing = () => {
+  const handleShowDrawing = () => {
     const png = exportPng();
     onSaveSketchPreview(png);
-    onSendSketchOnly(png);
-  };
-
-  const handleVoiceStopHere = () => {
-    const png = exportPng();
-    onSaveSketchPreview(png);
-    onStopVoiceWithSketch(png);
+    if (isLiveActive) {
+      // Send straight into the active Gemini Live call without closing full-screen!
+      onSendSketchLive(png);
+    } else {
+      onSendSketchOnly(png);
+    }
   };
 
   const handleHintClick = () => {
@@ -211,6 +215,24 @@ export default function FullScreenSketchModal({
             {subject.emoji} {subject.code}
           </span>
           <span className="text-sm font-extrabold text-slate-800 truncate">手書きノート（全画面）</span>
+
+          {/* Live Call Status Pill in Full-Screen */}
+          {isLiveActive && (
+            <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-50 border-2 border-emerald-300 text-xs font-extrabold text-emerald-700">
+              <div className="flex items-center gap-0.5 h-3">
+                {[0, 1, 2, 3].map((i) => (
+                  <span key={i} className="wave-bar w-1 h-full rounded-full bg-emerald-500" />
+                ))}
+              </div>
+              <span>
+                {liveState === 'speaking'
+                  ? 'しょうたが話してるよ'
+                  : liveMuted
+                  ? 'ミュート中'
+                  : 'リアルタイム通話中'}
+              </span>
+            </div>
+          )}
         </div>
 
         <div className="flex items-center gap-2 flex-wrap">
@@ -241,7 +263,6 @@ export default function FullScreenSketchModal({
                 ? 'bg-indigo-600 text-white border-indigo-700'
                 : 'bg-slate-50 text-slate-700 border-slate-200'
             }`}
-            title="オンにするとApple Pencilだけで書けて、手のひらの誤タッチを防ぎます"
           >
             <PenTool className="w-3.5 h-3.5" />
             Pencil専用 {pencilOnly ? 'ON' : 'OFF'}
@@ -261,7 +282,7 @@ export default function FullScreenSketchModal({
       {/* Collapsible Problem Peek Strip */}
       {showProblemPeek && (
         <div className="bg-sky-50/90 border-b-2 border-sky-200 px-4 py-2.5 text-xs sm:text-sm shrink-0">
-          <div className="max-w-5xl mx-auto flex flex-wrap items-center justify-between gap-2">
+          <div className="max-w-5xl mx-auto">
             <div
               className="problem-readable font-bold text-slate-800 leading-relaxed"
               dangerouslySetInnerHTML={{
@@ -316,7 +337,7 @@ export default function FullScreenSketchModal({
         />
       </div>
 
-      {/* Bottom Stationery + Voice + Send Bar */}
+      {/* Bottom Stationery + Live Call Controls */}
       <div className="bg-white border-t-2 border-sky-200 px-3 sm:px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 shrink-0">
         <div className="flex items-center gap-1.5 flex-wrap">
           {[
@@ -388,37 +409,56 @@ export default function FullScreenSketchModal({
           </button>
         </div>
 
-        {/* Voice + Send Controls right inside Full-Screen */}
+        {/* Live Call + Show Drawing Controls */}
         <div className="flex items-center gap-2 flex-wrap">
-          {!isRecording ? (
+          {!isLiveActive ? (
             <button
               type="button"
-              onClick={onStartVoice}
+              onClick={onStartLiveCall}
               className="btn-pop px-4 py-2.5 rounded-2xl text-white text-xs sm:text-sm font-extrabold border-b-4 flex items-center gap-1.5 shadow-sm"
-              style={{ background: 'linear-gradient(135deg,#f97316,#fb923c)', borderColor: '#c2410c' }}
+              style={{ background: 'linear-gradient(135deg,#10b981,#059669)', borderColor: '#047857' }}
             >
               <Mic className="w-4 h-4" />
-              かきながら声で説明する
+              リアルタイム通話スタート
             </button>
           ) : (
-            <button
-              type="button"
-              onClick={handleVoiceStopHere}
-              className="btn-pop px-4 py-2.5 rounded-2xl text-white text-xs sm:text-sm font-extrabold border-b-4 flex items-center gap-2 shadow-sm animate-pulse"
-              style={{ background: '#ea580c', borderColor: '#9a3412' }}
-            >
-              <span>⏹ 話しおわり（図＋声を送る・{recordingSeconds}秒）</span>
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={onToggleLiveMute}
+                className={`btn-pop px-3.5 py-2.5 rounded-2xl border-2 text-xs font-extrabold flex items-center gap-1 ${
+                  liveMuted
+                    ? 'bg-amber-100 border-amber-400 text-amber-900'
+                    : 'bg-slate-100 border-slate-200 text-slate-700'
+                }`}
+              >
+                {liveMuted ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
+                {liveMuted ? 'ミュート解除' : 'ミュート'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onSaveSketchPreview(exportPng());
+                  onClose();
+                  onEndLiveCall();
+                }}
+                className="btn-pop px-3.5 py-2.5 rounded-2xl text-white text-xs font-extrabold border-b-4 flex items-center gap-1"
+                style={{ background: '#ef4444', borderColor: '#b91c1c' }}
+              >
+                <PhoneOff className="w-4 h-4" />
+                通話おわり
+              </button>
+            </>
           )}
 
           <button
             type="button"
-            onClick={handleSendDrawing}
+            onClick={handleShowDrawing}
             className="btn-pop px-4 py-2.5 rounded-2xl text-white text-xs sm:text-sm font-extrabold border-b-4 flex items-center gap-1.5 shadow-sm"
             style={{ background: 'linear-gradient(135deg,#0ea5e9,#6366f1)', borderColor: '#4338ca' }}
           >
             <Send className="w-4 h-4" />
-            この図をしょうたに見せる
+            {isLiveActive ? '🎨 今の図を見せる' : 'この図をしょうたに見せる'}
           </button>
         </div>
       </div>

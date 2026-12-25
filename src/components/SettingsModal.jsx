@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { X, KeyRound, Volume2, RotateCcw, RefreshCw, ShieldCheck, Brain } from 'lucide-react';
 import { CURATED_GEMINI_MODELS, testGeminiConnection } from '../services/gemini';
+import { LIVE_VOICES } from '../services/geminiLive';
 
 export default function SettingsModal({
   open,
@@ -8,6 +9,7 @@ export default function SettingsModal({
   apiKey,
   ocrModel,
   chatModel,
+  liveVoice,
   availableModels,
   autoFallback,
   highAccuracy,
@@ -19,6 +21,7 @@ export default function SettingsModal({
   const [keyVal, setKeyVal] = useState(apiKey);
   const [ocrVal, setOcrVal] = useState(ocrModel);
   const [chatVal, setChatVal] = useState(chatModel);
+  const [voiceVal, setVoiceVal] = useState(liveVoice || 'Puck');
   const [customOcr, setCustomOcr] = useState('');
   const [customChat, setCustomChat] = useState('');
   const [fallbackVal, setFallbackVal] = useState(autoFallback);
@@ -34,13 +37,14 @@ export default function SettingsModal({
       setKeyVal(apiKey);
       setOcrVal(ocrModel);
       setChatVal(chatModel);
+      setVoiceVal(liveVoice || 'Puck');
       setFallbackVal(autoFallback);
       setAccuracyVal(highAccuracy);
       setTtsVal(ttsEnabled);
       setModelsList(availableModels?.length ? availableModels : CURATED_GEMINI_MODELS);
       setTestResult(null);
     }
-  }, [open, apiKey, ocrModel, chatModel, availableModels, autoFallback, highAccuracy, ttsEnabled]);
+  }, [open, apiKey, ocrModel, chatModel, liveVoice, availableModels, autoFallback, highAccuracy, ttsEnabled]);
 
   if (!open) return null;
 
@@ -94,6 +98,7 @@ export default function SettingsModal({
       apiKey: keyVal.trim(),
       ocrModel: customOcr.trim() || ocrVal,
       chatModel: customChat.trim() || chatVal,
+      liveVoice: voiceVal,
       autoFallback: fallbackVal,
       highAccuracy: accuracyVal,
       ttsEnabled: ttsVal
@@ -243,7 +248,7 @@ export default function SettingsModal({
             <label className="flex items-center justify-between p-3 rounded-2xl bg-amber-50/70 border-2 border-amber-200 cursor-pointer">
               <span className="font-extrabold text-slate-800 flex items-center gap-1.5">
                 <Volume2 className="w-4 h-4 text-amber-600" />
-                しょうたの返事を声で読み上げる
+                テキスト会話時の読み上げ（ブラウザ音声）
               </span>
               <input
                 type="checkbox"
@@ -252,6 +257,21 @@ export default function SettingsModal({
                 className="accent-amber-500 w-4 h-4 shrink-0"
               />
             </label>
+
+            <div className="p-3 rounded-2xl bg-orange-50/70 border-2 border-orange-200 space-y-1.5">
+              <div className="font-extrabold text-orange-800">🎙️ リアルタイム通話の「しょうた」の声（Gemini Live）</div>
+              <select
+                value={voiceVal}
+                onChange={(e) => setVoiceVal(e.target.value)}
+                className="w-full px-2.5 py-2 rounded-xl bg-white border-2 border-orange-200 font-bold text-slate-800"
+              >
+                {LIVE_VOICES.map((v) => (
+                  <option key={v.id} value={v.id}>
+                    {v.label}
+                  </option>
+                ))}
+              </select>
+            </div>
           </div>
         </div>
 

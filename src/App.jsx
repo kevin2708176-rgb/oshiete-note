@@ -1,22 +1,33 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Settings, Mic, Lightbulb, Send, CheckCircle2, KeyRound, ChevronDown } from 'lucide-react';
+import {
+  Settings,
+  Phone,
+  PhoneOff,
+  Mic,
+  MicOff,
+  Lightbulb,
+  Send,
+  CheckCircle2,
+  KeyRound,
+  ChevronDown,
+  Captions,
+  CaptionsOff
+} from 'lucide-react';
 import { INITIAL_SUBJECTS, INITIAL_REVIEW_ITEMS, SUBJECT_LIST } from './data/sapix4th';
 import {
   askShotaWithGemini,
   CURATED_GEMINI_MODELS,
   DEFAULT_CHAT_MODEL,
   DEFAULT_OCR_MODEL,
-  fetchAvailableGeminiModels
+  fetchAvailableGeminiModels,
+  summarizeLiveConversation
 } from './services/gemini';
-import {
-  startAudioRecording,
-  createJapaneseRecognizer,
-  isSpeechRecognitionSupported,
-  speakJapanese
-} from './services/speech';
+import { GeminiLiveSession } from './services/geminiLive';
+import { speakJapanese } from './services/speech';
 import { NotebookMascot, ShotaAvatar } from './components/ShotaAvatar';
 import ProblemReader from './components/ProblemReader';
 import FullScreenSketchModal from './components/FullScreenSketchModal';
+import SummaryCardModal from './components/SummaryCardModal';
 import ImportModal from './components/ImportModal';
 import SettingsModal from './components/SettingsModal';
 import ReviewNotebook from './components/ReviewNotebook';
@@ -26,6 +37,7 @@ const STORAGE_KEYS = {
   apiKey: 'oshiete_gemini_api_key',
   ocrModel: 'oshiete_gemini_ocr_model_v2',
   chatModel: 'oshiete_gemini_chat_model_v2',
+  liveVoice: 'oshiete_gemini_live_voice_v1',
   autoFallback: 'oshiete_auto_fallback_v2',
   highAccuracy: 'oshiete_high_accuracy_v2',
   tts: 'oshiete_tts_enabled',
@@ -50,20 +62,24 @@ export default function App() {
     return Number.isFinite(saved) && saved > 0 ? saved : 2;
   });
 
-  // Settings & Dynamic Models
+  // Settings & Models
   const [apiKey, setApiKey] = useState(() => localStorage.getItem(STORAGE_KEYS.apiKey) || '');
   const [ocrModel, setOcrModel] = useState(() => localStorage.getItem(STORAGE_KEYS.ocrModel) || DEFAULT_OCR_MODEL);
   const [chatModel, setChatModel] = useState(() => localStorage.getItem(STORAGE_KEYS.chatModel) || DEFAULT_CHAT_MODEL);
+  const [liveVoice, setLiveVoice] = useState(() => localStorage.getItem(STORAGE_KEYS.liveVoice) || 'Puck');
   const [availableModels, setAvailableModels] = useState(CURATED_GEMINI_MODELS);
   const [autoFallback, setAutoFallback] = useState(() => localStorage.getItem(STORAGE_KEYS.autoFallback) !== 'false');
   const [highAccuracy, setHighAccuracy] = useState(() => localStorage.getItem(STORAGE_KEYS.highAccuracy) !== 'false');
   const [ttsEnabled, setTtsEnabled] = useState(() => localStorage.getItem(STORAGE_KEYS.tts) !== 'false');
 
-  // Modals & Quick Model Popover
+  // Modals & Popovers
   const [importOpen, setImportOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [sketchOpen, setSketchOpen] = useState(false);
   const [quickModelOpen, setQuickModelOpen] = useState(false);
+  const [summaryOpen, setSummaryOpen] = useState(false);
+  const [summaryLoading, setSummaryLoading] = useState(false);
+  const [summaryData, setSummaryData] = useState(null);
 
   // Active Subject & Question
   const subject = subjects[currentSubjectId];
@@ -79,7 +95,6 @@ export default function App() {
   const [hintLevel, setHintLevel] = useState(0);
   const [dynamicHints, setDynamicHints] = useState(INITIAL_SUBJECTS.math.questions[0].hints);
   const [lastParentSummary, setLastParentSummary] = useState('');
-  const [lastAudioObjectUrl, setLastAudioObjectUrl] = useState(null);
   const [inputText, setInputText] = useState('');
   const [aiThinking, setAiThinking] = useState(false);
 
@@ -87,13 +102,16 @@ export default function App() {
   const [sketchStrokes, setSketchStrokes] = useState([]);
   const [savedSketchUrl, setSavedSketchUrl] = useState(null);
 
-  // Voice recording state
-  const [isRecording, setIsRecording] = useState(false);
-  const [recordingSeconds, setRecordingSeconds] = useState(0);
-  const [liveTranscript, setLiveTranscript] = useState('');
-  const mediaRecorderRef = useRef(null);
-  const speechRecRef = useRef(null);
-  const recordTimerRef = useRef(null);
+  // Gemini Live Full-Duplex Voice State
+  const [liveState, setLiveState] = useState('idle'); // 'idle' | 'connecting' | 'listening' | 'speaking'
+  const [liveMuted, setLiveMuted] = useState(false);
+  const [showCaptions, setShowCaptions] = useState(true);
+  const [liveAudioLevel, setLiveAudioLevel] = useState(0);
+  const [liveSeconds, setLiveSeconds] = useState(0);
+  const [livePendingCaption, setLivePendingCaption] = useState(null); // { role, text }
+  const liveSessionRef = useRef(null);
+  const liveTranscriptRef = useRef([]);
+  const liveTimerRef = useRef(null);
 
   // Toast
   const [toast, setToast] = useState('');
@@ -106,19 +124,14 @@ export default function App() {
     toastTimerRef.current = setTimeout(() => setToast(''), 3400);
   };
 
-  // Auto-fetch live available Gemini models whenever apiKey changes
   useEffect(() => {
     if (!apiKey) return;
     let cancelled = false;
     fetchAvailableGeminiModels(apiKey)
       .then((models) => {
-        if (!cancelled && models.length > 0) {
-          setAvailableModels(models);
-        }
+        if (!cancelled && models.length > 0) setAvailableModels(models);
       })
-      .catch(() => {
-        // Silent background fallback to curated list
-      });
+      .catch(() => {});
     return () => {
       cancelled = true;
     };
@@ -138,7 +151,15 @@ export default function App() {
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages, aiThinking]);
+  }, [messages, livePendingCaption, aiThinking]);
+
+  // Cleanup live session on unmount
+  useEffect(() => {
+    return () => {
+      clearInterval(liveTimerRef.current);
+      liveSessionRef.current?.stop();
+    };
+  }, []);
 
   const updateOcrModel = (m) => {
     setOcrModel(m);
@@ -150,7 +171,20 @@ export default function App() {
     localStorage.setItem(STORAGE_KEYS.chatModel, m);
   };
 
+  const stopLiveSessionSilently = () => {
+    clearInterval(liveTimerRef.current);
+    if (liveSessionRef.current) {
+      liveSessionRef.current.stop();
+      liveSessionRef.current = null;
+    }
+    setLiveState('idle');
+    setLiveMuted(false);
+    setLiveAudioLevel(0);
+    setLivePendingCaption(null);
+  };
+
   const resetSessionForQuestion = (q) => {
+    stopLiveSessionSilently();
     setMessages([{ role: 'ai', text: q.opener }]);
     setMood('confused');
     setMoodText('「うーん、ここむずかしいよ〜」');
@@ -159,10 +193,10 @@ export default function App() {
     setHintLevel(0);
     setDynamicHints(q.hints || []);
     setLastParentSummary('');
-    setLastAudioObjectUrl(null);
     setInputText('');
     setSketchStrokes([]);
     setSavedSketchUrl(null);
+    liveTranscriptRef.current = [];
   };
 
   const switchSubject = (subId, customSubjects = subjects, qIdx = 0) => {
@@ -191,23 +225,194 @@ export default function App() {
     setHintLevel((lvl) => (lvl < total ? lvl + 1 : total));
   };
 
-  const sendExplanation = async ({ text = '', audioDataUrl = null, audioObjectUrl = null, sketchDataUrl = null }) => {
+  // ==================== GEMINI LIVE FULL-DUPLEX VOICE ====================
+  const handleStartLiveCall = async () => {
+    if (liveState !== 'idle') return;
+    if (!apiKey) {
+      showToast('🔑 リアルタイム音声通話には Gemini API キーが必要です（設定をひらきます）');
+      setSettingsOpen(true);
+      return;
+    }
+
+    liveTranscriptRef.current = [];
+    setLiveSeconds(0);
+    setLiveMuted(false);
+    setLivePendingCaption(null);
+
+    const session = new GeminiLiveSession({
+      apiKey,
+      voiceName: liveVoice,
+      subject,
+      question: activeQuestion,
+      onStateChange: (st) => {
+        setLiveState(st);
+        if (st === 'speaking') {
+          setMood('thinking');
+          setMoodText('「しょうたが話しているよ…」');
+        } else if (st === 'listening') {
+          setMood('confused');
+          setMoodText('「うんうん、聞いてるよ！」');
+        }
+      },
+      onTranscript: ({ role, text, final }) => {
+        if (!final) {
+          setLivePendingCaption({ role, text });
+        } else if (text.trim()) {
+          setLivePendingCaption(null);
+          const entry = { role, text: text.trim() };
+          liveTranscriptRef.current.push(entry);
+          setMessages((prev) => [...prev, { id: Date.now() + Math.random(), ...entry }]);
+          if (role === 'user') {
+            setStep((s) => Math.max(s, 2));
+          }
+        }
+      },
+      onAudioLevel: (lvl) => setLiveAudioLevel(lvl),
+      onError: (errMsg) => showToast(`⚠️ ${errMsg}`)
+    });
+
+    // CRITICAL for iPad Safari: unlock AudioContext synchronously inside click handler!
+    try {
+      session.unlockAudioContextSync();
+    } catch (err) {
+      showToast(`⚠️ ${err.message}`);
+      return;
+    }
+
+    liveSessionRef.current = session;
+
+    try {
+      await session.connect();
+      showToast(`🎙️ しょうたとつながったよ！そのまま話しかけてね（${session.activeModel}）`);
+      clearInterval(liveTimerRef.current);
+      liveTimerRef.current = setInterval(() => {
+        setLiveSeconds((s) => s + 1);
+      }, 1000);
+    } catch (err) {
+      stopLiveSessionSilently();
+      showToast(`⚠️ 接続エラー：${err.message}`);
+    }
+  };
+
+  const handleToggleLiveMute = () => {
+    const next = !liveMuted;
+    setLiveMuted(next);
+    liveSessionRef.current?.setMuted(next);
+  };
+
+  const handleSendSketchLive = (pngUrl) => {
+    if (!pngUrl) {
+      showToast('✏️ 先にボードに図をかいてみよう！');
+      return;
+    }
+    const ok = liveSessionRef.current?.sendSketchImage(pngUrl);
+    if (ok) {
+      showToast('🎨 今の図をしょうたに送ったよ！そのまま話してみてね');
+    } else {
+      showToast('⚠️ 通話が接続されていません');
+    }
+  };
+
+  const handleEndLiveCallAndSummarize = async () => {
+    const transcriptSnapshot = [...liveTranscriptRef.current];
+    stopLiveSessionSilently();
+
+    setSummaryOpen(true);
+    setSummaryLoading(true);
+    setSummaryData(null);
+
+    if (apiKey && transcriptSnapshot.length > 0) {
+      try {
+        const res = await summarizeLiveConversation({
+          apiKey,
+          model: chatModel,
+          autoFallback,
+          subject,
+          question: activeQuestion,
+          transcriptLines: transcriptSnapshot
+        });
+        const parsed = res.parsed;
+        setSummaryData(parsed);
+        setStars(parsed.stars || 3);
+        setStep(3);
+        setMood('aha');
+        setMoodText('「まとめカードできたよ！」');
+        if (parsed.stars === 3) {
+          setDailyDone((d) => d + 1);
+        }
+      } catch (err) {
+        setSummaryData({
+          keyPoints: [
+            `${subject.code}（${activeQuestion.title}）について自分の声で説明できた`,
+            'しょうたの質問にリアルタイムで答えながら考えを整理した',
+            '復習ノートからいつでもポイントを見直せる'
+          ],
+          hesitationPoint: `まとめ生成時にエラーが出たため簡易保存します（${err.message.slice(0, 60)}）`,
+          stars: 2,
+          parentNote: 'リアルタイム音声で最後まで取り組めました。'
+        });
+      } finally {
+        setSummaryLoading(false);
+      }
+    } else {
+      await new Promise((r) => setTimeout(r, 350));
+      setSummaryData({
+        keyPoints: [
+          `${activeQuestion.title} の考え方を自分の言葉で話してみた`,
+          'つまずきそうなポイントを図やヒントで確認した',
+          'テスト前に要点を見返せるように記録を残した'
+        ],
+        hesitationPoint: 'もう一度最初から最後まで自分の言葉で言い切れるとさらにバッチリ！',
+        stars: 3,
+        parentNote: '声に出して説明することで理解のあやふやな部分を確認できました。'
+      });
+      setStars(3);
+      setStep(3);
+      setMood('aha');
+      setMoodText('「おつかれさま！」');
+      setSummaryLoading(false);
+    }
+  };
+
+  const handleSaveSummaryCard = (summary) => {
+    const bullets = (summary.keyPoints || []).map((k, i) => `${i + 1}. ${k}`).join(' ／ ');
+    const newEntry = {
+      id: 'r_' + Date.now(),
+      subject: subject.id,
+      code: subject.code,
+      title: activeQuestion.title,
+      date: 'たった今',
+      stars: summary.stars || 3,
+      duration: liveSeconds > 0 ? `${Math.floor(liveSeconds / 60)}:${String(liveSeconds % 60).padStart(2, '0')}` : '1:00',
+      summary: summary.parentNote || summary.hesitationPoint || 'リアルタイム音声で説明クリア！',
+      transcript: bullets,
+      audioUrl: null
+    };
+
+    setReviewItems((prev) => {
+      const idx = prev.findIndex((r) => r.code === subject.code && r.title === activeQuestion.title);
+      if (idx >= 0) {
+        const copy = [...prev];
+        copy[idx] = { ...copy[idx], ...newEntry, id: copy[idx].id };
+        return copy;
+      }
+      return [newEntry, ...prev];
+    });
+    showToast(`✨ ${subject.code} の要点カードを復習ノート＆保護者レポートに保存したよ！`);
+  };
+
+  // ==================== TEXT / SKETCH TURN-BASED CHAT ====================
+  const sendTextOrSketch = async ({ text = '', sketchDataUrl = null }) => {
     const trimmed = (text || '').trim();
-    if (!trimmed && !audioDataUrl && !sketchDataUrl) return;
+    if (!trimmed && !sketchDataUrl) return;
 
-    if (audioObjectUrl) setLastAudioObjectUrl(audioObjectUrl);
-
-    const placeholderText =
-      trimmed ||
-      (audioDataUrl && sketchDataUrl
-        ? '🎙️🎨 （声と手書き図で説明中…）'
-        : audioDataUrl
-        ? '🎙️ （声で説明しました・聞きとり中…）'
-        : '🎨 （手書きの図をしょうたに見せたよ！）');
-
-    const userMsgId = Date.now();
+    const userMsg = {
+      id: Date.now(),
+      role: 'user',
+      text: trimmed || '🎨 （手書きの図をしょうたに見せたよ！）'
+    };
     const historySnapshot = messages;
-    setMessages((prev) => [...prev, { id: userMsgId, role: 'user', text: placeholderText }]);
+    setMessages((prev) => [...prev, userMsg]);
     setAiThinking(true);
 
     try {
@@ -221,55 +426,31 @@ export default function App() {
           question: activeQuestion,
           history: historySnapshot,
           userText: trimmed,
-          audioDataUrl,
           sketchDataUrl
         });
-
         const res = result.parsed;
         if (result.fallbackFrom) {
           updateChatModel(result.usedModel);
           showToast(`✨ 会話モデルを自動で ${result.usedModel} に切り替えました！`);
         }
-
-        if (res.userTranscript && res.userTranscript.trim()) {
-          setMessages((prev) =>
-            prev.map((m) =>
-              m.id === userMsgId
-                ? {
-                    ...m,
-                    text: sketchDataUrl ? `🎙️ ${res.userTranscript.trim()}（＋手書き図）` : `🎙️ ${res.userTranscript.trim()}`
-                  }
-                : m
-            )
-          );
-        }
-
         setMood(res.mood || 'thinking');
         setMoodText(res.moodText || '「なるほど〜！」');
         setStep(res.step || Math.min(3, step + 1));
         setStars(res.stars || Math.min(3, stars + 1));
-        if (Array.isArray(res.hints) && res.hints.length > 0) {
-          setDynamicHints(res.hints);
-        }
+        if (Array.isArray(res.hints) && res.hints.length > 0) setDynamicHints(res.hints);
         if (res.summaryForParent) setLastParentSummary(res.summaryForParent);
-
-        const aiMsg = { role: 'ai', text: res.reply, mastered: res.stars === 3 };
-        setMessages((prev) => [...prev, aiMsg]);
-        if (res.stars === 3 && stars < 3) {
-          setDailyDone((d) => d + 1);
-        }
+        setMessages((prev) => [...prev, { role: 'ai', text: res.reply, mastered: res.stars === 3 }]);
+        if (res.stars === 3 && stars < 3) setDailyDone((d) => d + 1);
         speakJapanese(res.reply, ttsEnabled);
       } else {
         await new Promise((r) => setTimeout(r, 380));
-        if (sketchDataUrl && !trimmed && !audioDataUrl) {
+        if (sketchDataUrl && !trimmed) {
           setMood('thinking');
           setMoodText('「わあ、図があるとわかりやすい！」');
           const reaction =
             activeQuestion.sketchReaction || '図をかいてくれてありがとう！すごくイメージしやすいよ！';
           setMessages((prev) => [...prev, { role: 'ai', text: reaction }]);
-          speakJapanese(reaction, ttsEnabled);
         } else {
-          const demoReplies = activeQuestion.demoReplies || ['まず大事な条件を整理して考えるんだよ！'];
           const demoFollowups = activeQuestion.demoAiFollowups || [
             {
               mood: 'thinking',
@@ -287,14 +468,6 @@ export default function App() {
               summaryForParent: '自分の言葉で筋道立てて説明できました！'
             }
           ];
-
-          if (!trimmed && audioDataUrl) {
-            const fallbackText = demoReplies[Math.min(step - 1, demoReplies.length - 1)];
-            setMessages((prev) =>
-              prev.map((m) => (m.id === userMsgId ? { ...m, text: `🎙️ ${fallbackText}` } : m))
-            );
-          }
-
           const demoIdx = Math.min(step - 1, demoFollowups.length - 1);
           const next = demoFollowups[demoIdx];
           setMood(next.mood);
@@ -303,144 +476,27 @@ export default function App() {
           setStars(next.stars);
           if (next.summaryForParent) setLastParentSummary(next.summaryForParent);
           setMessages((prev) => [...prev, { role: 'ai', text: next.reply, mastered: next.stars === 3 }]);
-          if (next.stars === 3 && stars < 3) {
-            setDailyDone((d) => d + 1);
-          }
-          speakJapanese(next.reply, ttsEnabled);
+          if (next.stars === 3 && stars < 3) setDailyDone((d) => d + 1);
         }
       }
     } catch (err) {
       showToast(`⚠️ ${err.message}`);
-      setMessages((prev) => [
-        ...prev,
-        {
-          role: 'ai',
-          text: 'ごめんね、AIモデルとの通信がうまくいかなかったみたい。右上の設定から「Key診断＆取得」を押してモデルを確認してみてね！'
-        }
-      ]);
     } finally {
       setAiThinking(false);
     }
   };
 
-  // ==================== VOICE RECORDING ====================
-  const handleStartVoice = async () => {
-    if (isRecording || aiThinking) return;
-    setIsRecording(true);
-    setRecordingSeconds(0);
-    setLiveTranscript('');
-
-    clearInterval(recordTimerRef.current);
-    recordTimerRef.current = setInterval(() => {
-      setRecordingSeconds((s) => s + 1);
-    }, 1000);
-
-    try {
-      mediaRecorderRef.current = await startAudioRecording();
-    } catch {
-      mediaRecorderRef.current = null;
-      if (apiKey) {
-        showToast('🎤 マイク許可がないため、テキスト/デモ入力に切り替えます');
-      }
-    }
-
-    if (!apiKey && isSpeechRecognitionSupported()) {
-      const rec = createJapaneseRecognizer({
-        onInterim: (txt) => setLiveTranscript(txt)
-      });
-      speechRecRef.current = rec;
-      rec?.start();
-    }
-  };
-
-  const handleStopVoice = async (overrideSketchUrl = null) => {
-    if (!isRecording) return;
-    setIsRecording(false);
-    clearInterval(recordTimerRef.current);
-
-    let audioDataUrl = null;
-    let audioObjectUrl = null;
-    if (mediaRecorderRef.current) {
-      try {
-        const res = await mediaRecorderRef.current.stop();
-        audioDataUrl = res?.dataUrl || null;
-        audioObjectUrl = res?.objectUrl || null;
-      } catch {
-        // ignore
-      }
-      mediaRecorderRef.current = null;
-    }
-
-    let spokenText = liveTranscript.trim();
-    if (speechRecRef.current) {
-      try {
-        const t = speechRecRef.current.stop();
-        spokenText = spokenText || t || '';
-      } catch {
-        // ignore
-      }
-      speechRecRef.current = null;
-    }
-    setLiveTranscript('');
-
-    const sketchToSend = overrideSketchUrl || savedSketchUrl || null;
-    if (sketchOpen) setSketchOpen(false);
-
-    if (apiKey && audioDataUrl) {
-      await sendExplanation({ audioDataUrl, audioObjectUrl, sketchDataUrl: sketchToSend });
-      return;
-    }
-
-    if (spokenText) {
-      await sendExplanation({ text: spokenText, audioObjectUrl, sketchDataUrl: sketchToSend });
-      return;
-    }
-
-    const demoReplies = activeQuestion.demoReplies || ['まず大事な条件を整理して考えるんだよ！'];
-    const fallback = demoReplies[Math.min(step - 1, demoReplies.length - 1)];
-    if (apiKey && !audioDataUrl) {
-      showToast('🎤 マイク音声が取得できませんでした（Safariのマイク許可を確認してください）');
-    }
-    await sendExplanation({ text: fallback, audioObjectUrl, sketchDataUrl: sketchToSend });
-  };
-
-  const handleSendSketchFromModal = (pngUrl) => {
-    if (!pngUrl) {
-      showToast('✏️ 先にボードに図やメモをかいてみよう！');
-      return;
-    }
-    setSketchOpen(false);
-    sendExplanation({ sketchDataUrl: pngUrl });
-  };
-
-  const handleSaveToReview = () => {
+  const handleSaveTextSession = () => {
     const userLines = messages
       .filter((m) => m.role === 'user')
-      .map((m) => m.text.replace(/^🎙️\s*/, ''))
+      .map((m) => m.text)
       .join(' ');
-    const newEntry = {
-      id: 'r_' + Date.now(),
-      subject: subject.id,
-      code: subject.code,
-      title: activeQuestion.title,
-      date: 'たった今',
+    handleSaveSummaryCard({
+      keyPoints: [userLines || `${activeQuestion.title} を説明クリア`],
+      hesitationPoint: '',
       stars,
-      duration: recordingSeconds > 0 ? `0:${String(recordingSeconds).padStart(2, '0')}` : '0:40',
-      summary: lastParentSummary || 'しょうたに自分の言葉で最後まで説明してクリア！🎉',
-      transcript: userLines || (activeQuestion.demoReplies && activeQuestion.demoReplies[0]) || '説明クリア！',
-      audioUrl: lastAudioObjectUrl
-    };
-
-    setReviewItems((prev) => {
-      const idx = prev.findIndex((r) => r.code === subject.code && r.title === activeQuestion.title);
-      if (idx >= 0) {
-        const copy = [...prev];
-        copy[idx] = { ...copy[idx], ...newEntry, id: copy[idx].id };
-        return copy;
-      }
-      return [newEntry, ...prev];
+      parentNote: lastParentSummary || 'しょうたに自分の言葉で最後まで説明してクリア！🎉'
     });
-    showToast(`✨ ${subject.code} を復習ノートに保存したよ！`);
   };
 
   const handleImportMaterial = ({ subject: subId, code, noEquation, originalImage, answerImage, parsedPage }) => {
@@ -490,6 +546,7 @@ export default function App() {
     apiKey: k,
     ocrModel: om,
     chatModel: cm,
+    liveVoice: lv,
     autoFallback: af,
     highAccuracy: ha,
     ttsEnabled: t
@@ -497,19 +554,22 @@ export default function App() {
     setApiKey(k);
     setOcrModel(om);
     setChatModel(cm);
+    setLiveVoice(lv || 'Puck');
     setAutoFallback(af);
     setHighAccuracy(ha);
     setTtsEnabled(t);
     localStorage.setItem(STORAGE_KEYS.apiKey, k);
     localStorage.setItem(STORAGE_KEYS.ocrModel, om);
     localStorage.setItem(STORAGE_KEYS.chatModel, cm);
+    localStorage.setItem(STORAGE_KEYS.liveVoice, lv || 'Puck');
     localStorage.setItem(STORAGE_KEYS.autoFallback, String(af));
     localStorage.setItem(STORAGE_KEYS.highAccuracy, String(ha));
     localStorage.setItem(STORAGE_KEYS.tts, String(t));
-    showToast(k ? `✨ 保存しました（読取: ${om}）` : '⚙️ 設定を保存しました（デモモード）');
+    showToast(k ? `✨ 保存しました（声: ${lv || 'Puck'}）` : '⚙️ 設定を保存しました（デモモード）');
   };
 
   const handleResetDemo = () => {
+    stopLiveSessionSilently();
     setSubjects(INITIAL_SUBJECTS);
     setReviewItems(INITIAL_REVIEW_ITEMS);
     setDailyDone(2);
@@ -521,6 +581,8 @@ export default function App() {
   const ringOffset = 84.82 * (1 - Math.min(dailyDone, dailyTarget) / dailyTarget);
   const currentHintText =
     hintLevel > 0 ? dynamicHints[Math.min(hintLevel - 1, dynamicHints.length - 1)] : null;
+  const isLiveActive = liveState !== 'idle';
+  const liveTimeText = `${Math.floor(liveSeconds / 60)}:${String(liveSeconds % 60).padStart(2, '0')}`;
 
   return (
     <div className="min-h-screen bg-playful text-slate-800">
@@ -544,7 +606,6 @@ export default function App() {
                   小4・SAPIX
                 </span>
 
-                {/* Quick Model Switcher Pill */}
                 <button
                   type="button"
                   onClick={() => (apiKey ? setQuickModelOpen((v) => !v) : setSettingsOpen(true))}
@@ -567,11 +628,7 @@ export default function App() {
             <div className="absolute left-4 top-16 z-40 w-80 max-w-[92vw] bg-white border-2 border-sky-300 rounded-2xl p-3.5 shadow-xl space-y-2.5 text-xs">
               <div className="flex items-center justify-between font-extrabold text-slate-800">
                 <span>⚡ モデルをクイック切替</span>
-                <button
-                  type="button"
-                  onClick={() => setQuickModelOpen(false)}
-                  className="text-slate-400 hover:text-slate-700"
-                >
+                <button type="button" onClick={() => setQuickModelOpen(false)} className="text-slate-400">
                   ✕
                 </button>
               </div>
@@ -585,9 +642,7 @@ export default function App() {
                   }}
                   className="w-full px-2.5 py-1.5 rounded-xl bg-slate-50 border border-slate-200 font-bold text-slate-800"
                 >
-                  {!availableModels.some((m) => m.id === ocrModel) && (
-                    <option value={ocrModel}>{ocrModel}</option>
-                  )}
+                  {!availableModels.some((m) => m.id === ocrModel) && <option value={ocrModel}>{ocrModel}</option>}
                   {availableModels.map((m) => (
                     <option key={m.id} value={m.id}>
                       {m.tier === 'pro' ? '⭐ ' : '⚡ '}
@@ -597,7 +652,7 @@ export default function App() {
                 </select>
               </label>
               <label className="block space-y-1">
-                <span className="font-bold text-indigo-700">💬 しょうた会話（高速）</span>
+                <span className="font-bold text-indigo-700">💬 まとめ・テキスト会話用</span>
                 <select
                   value={chatModel}
                   onChange={(e) => {
@@ -606,9 +661,7 @@ export default function App() {
                   }}
                   className="w-full px-2.5 py-1.5 rounded-xl bg-slate-50 border border-slate-200 font-bold text-slate-800"
                 >
-                  {!availableModels.some((m) => m.id === chatModel) && (
-                    <option value={chatModel}>{chatModel}</option>
-                  )}
+                  {!availableModels.some((m) => m.id === chatModel) && <option value={chatModel}>{chatModel}</option>}
                   {availableModels.map((m) => (
                     <option key={m.id} value={m.id}>
                       {m.tier === 'pro' ? '⭐ ' : '⚡ '}
@@ -625,7 +678,7 @@ export default function App() {
                 }}
                 className="w-full py-1.5 rounded-xl bg-sky-50 border border-sky-200 text-sky-700 font-extrabold"
               >
-                詳細設定・Key診断をひらく →
+                詳細設定・声の選択をひらく →
               </button>
             </div>
           )}
@@ -694,7 +747,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => setSettingsOpen(true)}
-              title="AI・モデル設定"
+              title="AI・音声設定"
               className="btn-pop w-10 h-10 rounded-2xl bg-slate-100 border-2 border-slate-200 flex items-center justify-center text-slate-600 hover:bg-slate-200/70"
             >
               <Settings className="w-4 h-4" />
@@ -758,18 +811,24 @@ export default function App() {
                 />
               </div>
 
-              {/* Right Pane: Shota Classmate */}
+              {/* Right Pane: Shota Live Voice & Chat */}
               <div className="lg:col-span-5 bg-white border-2 border-amber-200 rounded-3xl p-3.5 sm:p-4 flex flex-col gap-3 min-w-0 card-cute">
                 <div className="flex items-center justify-between gap-2 pb-2.5 border-b-2 border-dashed border-slate-200">
                   <div className="flex items-center gap-3 min-w-0">
                     <div
-                      className="avatar-bob w-14 h-14 rounded-2xl border-2 border-amber-300 flex items-center justify-center shrink-0 shadow-sm"
+                      className={`avatar-bob w-14 h-14 rounded-2xl border-2 flex items-center justify-center shrink-0 shadow-sm ${
+                        liveState === 'speaking'
+                          ? 'border-emerald-400 ring-4 ring-emerald-200/70'
+                          : isLiveActive
+                          ? 'border-orange-400 ring-4 ring-orange-200/70'
+                          : 'border-amber-300'
+                      }`}
                       style={{ background: 'linear-gradient(135deg,#fef3c7,#fde68a)' }}
                     >
                       <ShotaAvatar mood={mood} />
                     </div>
                     <div className="min-w-0">
-                      <div className="flex items-center gap-1.5">
+                      <div className="flex items-center gap-1.5 flex-wrap">
                         <span className="text-base font-extrabold text-slate-800">しょうた</span>
                         <span className="text-xs px-2 py-0.5 rounded-full font-bold text-amber-800 bg-amber-100 border border-amber-300">
                           4年・となりの席
@@ -778,88 +837,150 @@ export default function App() {
                       <div className="text-xs font-bold text-slate-500 truncate mt-0.5">{moodText}</div>
                     </div>
                   </div>
-                  <div className="text-right shrink-0 px-2.5 py-1 rounded-2xl bg-amber-50 border-2 border-amber-200">
-                    <div className="text-base tracking-wider text-amber-500">
-                      {'★'.repeat(stars)}
-                      {'☆'.repeat(3 - stars)}
-                    </div>
-                    <div className="text-xs font-bold text-slate-500">
-                      {stars === 3 ? 'クリア！🎉' : stars === 2 ? 'あと少し！' : '説明ちゅう'}
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setShowCaptions((v) => !v)}
+                      title={showCaptions ? '字幕をかくす' : '字幕を表示'}
+                      className="p-2 rounded-xl bg-slate-50 border-2 border-slate-200 text-slate-600 hover:bg-slate-100"
+                    >
+                      {showCaptions ? <Captions className="w-4 h-4 text-sky-600" /> : <CaptionsOff className="w-4 h-4" />}
+                    </button>
+                    <div className="text-right px-2.5 py-1 rounded-2xl bg-amber-50 border-2 border-amber-200">
+                      <div className="text-sm tracking-wider text-amber-500">
+                        {'★'.repeat(stars)}
+                        {'☆'.repeat(3 - stars)}
+                      </div>
                     </div>
                   </div>
                 </div>
 
-                {/* 3-Step Pills */}
-                <div className="grid grid-cols-3 gap-1.5 text-center text-xs">
-                  {[
-                    { n: 1, label: '① 説明する' },
-                    { n: 2, label: '② 質問に答える' },
-                    { n: 3, label: '③ クリア！' }
-                  ].map((st) => {
-                    const isDone = step > st.n || (st.n === 3 && stars === 3);
-                    const isActive = step === st.n && !isDone;
-                    return (
-                      <div
-                        key={st.n}
-                        className="py-1.5 px-2 rounded-xl border-2 font-extrabold"
-                        style={
-                          isDone
-                            ? { background: 'rgba(16,185,129,0.14)', borderColor: '#34d399', color: '#059669' }
-                            : isActive
-                            ? { background: 'rgba(249,115,22,0.12)', borderColor: '#fb923c', color: '#ea580c' }
-                            : { background: '#f8fafc', borderColor: '#e2e8f0', color: '#94a3b8' }
-                        }
-                      >
-                        {st.label}
+                {/* Live Voice Active Banner (Waveform + Mute + Hangup) */}
+                {isLiveActive && (
+                  <div className="p-3 rounded-2xl border-2 border-emerald-300 bg-emerald-50/80 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <div className="flex items-center gap-2 font-extrabold text-emerald-800">
+                        <div className="flex items-center gap-1 h-4">
+                          {[0.5, 0.85, 1, 0.75, 0.6].map((mult, idx) => (
+                            <span
+                              key={idx}
+                              className="w-1.5 rounded-full bg-emerald-500 transition-all duration-75"
+                              style={{
+                                height: `${Math.max(
+                                  25,
+                                  Math.min(100, (liveState === 'speaking' ? 0.75 : liveAudioLevel) * 100 * mult + 22)
+                                )}%`
+                              }}
+                            />
+                          ))}
+                        </div>
+                        <span>
+                          {liveState === 'connecting'
+                            ? '接続ちゅう…'
+                            : liveState === 'speaking'
+                            ? 'しょうたが話してるよ（途中で話しかけてOK！）'
+                            : liveMuted
+                            ? '🔇 ミュート中'
+                            : '🎙️ リアルタイム通話中・そのまま話してね'}
+                        </span>
                       </div>
-                    );
-                  })}
-                </div>
+                      <span className="font-mono font-extrabold text-emerald-700 shrink-0">{liveTimeText}</span>
+                    </div>
 
-                {/* Chat Thread */}
-                <div className="flex-1 space-y-2.5 overflow-y-auto pr-1" style={{ minHeight: 260, maxHeight: 380 }}>
-                  {messages.map((m, i) => {
-                    const isUser = m.role === 'user';
-                    return (
-                      <div key={m.id || i} className={`flex msg-pop ${isUser ? 'justify-end' : 'justify-start'}`}>
-                        <div
-                          className={`max-w-[90%] rounded-2xl px-3.5 py-2.5 text-xs sm:text-sm leading-relaxed font-medium shadow-sm ${
-                            isUser
-                              ? 'text-white rounded-br-sm'
-                              : 'bg-amber-50/40 border-2 border-amber-200 text-slate-800 rounded-bl-sm'
-                          }`}
-                          style={isUser ? { background: 'linear-gradient(135deg,#0ea5e9,#6366f1)' } : {}}
-                        >
-                          <div>{m.text}</div>
-                          {m.mastered && (
-                            <div className="mt-2.5 pt-2 border-t-2 border-dashed border-amber-200 flex flex-wrap items-center justify-between gap-2">
-                              <span className="font-extrabold text-emerald-600 flex items-center gap-1">
-                                <CheckCircle2 className="w-3.5 h-3.5" />
-                                ★★★ 説明クリア！
-                              </span>
-                              <button
-                                type="button"
-                                onClick={handleSaveToReview}
-                                className="btn-pop px-3 py-1 rounded-xl text-white font-extrabold border-b-2 text-xs"
-                                style={{ background: '#10b981', borderColor: '#059669' }}
-                              >
-                                復習ノートに保存
-                              </button>
-                            </div>
-                          )}
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={handleToggleLiveMute}
+                        className={`btn-pop flex-1 py-2 px-3 rounded-xl border-2 text-xs font-extrabold flex items-center justify-center gap-1.5 ${
+                          liveMuted
+                            ? 'bg-amber-100 border-amber-400 text-amber-900'
+                            : 'bg-white border-emerald-200 text-slate-700'
+                        }`}
+                      >
+                        {liveMuted ? <MicOff className="w-3.5 h-3.5" /> : <Mic className="w-3.5 h-3.5" />}
+                        {liveMuted ? 'ミュート解除' : '🔇 ミュート'}
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={handleEndLiveCallAndSummarize}
+                        className="btn-pop flex-1 py-2 px-3 rounded-xl text-white text-xs font-extrabold border-b-4 flex items-center justify-center gap-1.5"
+                        style={{ background: 'linear-gradient(135deg,#ef4444,#f97316)', borderColor: '#b91c1c' }}
+                      >
+                        <PhoneOff className="w-3.5 h-3.5" />
+                        通話おわり・まとめを作る
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {/* Chat / Live Captions Area */}
+                {showCaptions ? (
+                  <div className="flex-1 space-y-2.5 overflow-y-auto pr-1" style={{ minHeight: 240, maxHeight: 360 }}>
+                    {messages.map((m, i) => {
+                      const isUser = m.role === 'user';
+                      return (
+                        <div key={m.id || i} className={`flex msg-pop ${isUser ? 'justify-end' : 'justify-start'}`}>
+                          <div
+                            className={`max-w-[90%] rounded-2xl px-3.5 py-2.5 text-xs sm:text-sm leading-relaxed font-medium shadow-sm ${
+                              isUser
+                                ? 'text-white rounded-br-sm'
+                                : 'bg-amber-50/40 border-2 border-amber-200 text-slate-800 rounded-bl-sm'
+                            }`}
+                            style={isUser ? { background: 'linear-gradient(135deg,#0ea5e9,#6366f1)' } : {}}
+                          >
+                            <div>{m.text}</div>
+                            {m.mastered && (
+                              <div className="mt-2.5 pt-2 border-t-2 border-dashed border-amber-200 flex flex-wrap items-center justify-between gap-2">
+                                <span className="font-extrabold text-emerald-600 flex items-center gap-1">
+                                  <CheckCircle2 className="w-3.5 h-3.5" />
+                                  ★★★ 説明クリア！
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={handleSaveTextSession}
+                                  className="btn-pop px-3 py-1 rounded-xl text-white font-extrabold border-b-2 text-xs"
+                                  style={{ background: '#10b981', borderColor: '#059669' }}
+                                >
+                                  復習ノートに保存
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+
+                    {/* Live streaming interim caption */}
+                    {livePendingCaption && (
+                      <div className={`flex ${livePendingCaption.role === 'user' ? 'justify-end' : 'justify-start'}`}>
+                        <div className="max-w-[90%] rounded-2xl px-3.5 py-2 text-xs leading-relaxed font-bold bg-slate-100 border-2 border-dashed border-slate-300 text-slate-600">
+                          {livePendingCaption.text}…
                         </div>
                       </div>
-                    );
-                  })}
-                  {aiThinking && (
-                    <div className="flex justify-start msg-pop">
-                      <div className="rounded-2xl px-3.5 py-2 bg-amber-50 border-2 border-amber-200 text-xs font-bold text-amber-700">
-                        しょうたが音声と図を確認しているよ…
+                    )}
+
+                    {aiThinking && (
+                      <div className="flex justify-start msg-pop">
+                        <div className="rounded-2xl px-3.5 py-2 bg-amber-50 border-2 border-amber-200 text-xs font-bold text-amber-700">
+                          しょうたが考えているよ…
+                        </div>
                       </div>
-                    </div>
-                  )}
-                  <div ref={chatEndRef} />
-                </div>
+                    )}
+                    <div ref={chatEndRef} />
+                  </div>
+                ) : (
+                  <div
+                    className="flex-1 rounded-2xl border-2 border-dashed border-amber-200 bg-amber-50/30 flex flex-col items-center justify-center p-6 text-center space-y-2"
+                    style={{ minHeight: 240 }}
+                  >
+                    <div className="text-3xl">🎧</div>
+                    <div className="text-sm font-extrabold text-slate-700">字幕オフ（耳に集中モード）</div>
+                    <p className="text-xs text-slate-500">
+                      しょうたの声だけを聞きながら自由に話してみよう！終わったら「通話おわり」で要点カードが作られます。
+                    </p>
+                  </div>
+                )}
 
                 {/* 3-Stage Progressive Hint Card */}
                 {currentHintText && (
@@ -890,19 +1011,18 @@ export default function App() {
                   </div>
                 )}
 
-                {/* Voice + Text Controls */}
+                {/* Main Live Call Start + Hint + Optional Text Input */}
                 <div className="space-y-2 pt-2 border-t-2 border-dashed border-slate-200">
-                  {!isRecording ? (
+                  {!isLiveActive && (
                     <div className="flex items-center gap-2">
                       <button
                         type="button"
-                        disabled={aiThinking}
-                        onClick={handleStartVoice}
-                        className="btn-pop flex-1 py-3 px-4 rounded-2xl text-white text-xs sm:text-sm font-extrabold border-b-4 flex items-center justify-center gap-2 shadow-sm disabled:opacity-60"
-                        style={{ background: 'linear-gradient(135deg,#f97316,#fb923c)', borderColor: '#c2410c' }}
+                        onClick={handleStartLiveCall}
+                        className="btn-pop flex-1 py-3 px-4 rounded-2xl text-white text-xs sm:text-sm font-extrabold border-b-4 flex items-center justify-center gap-2 shadow-sm"
+                        style={{ background: 'linear-gradient(135deg,#10b981,#059669)', borderColor: '#047857' }}
                       >
-                        <Mic className="w-4 h-4" />
-                        <span>おして話す（声で説明しよう！）</span>
+                        <Phone className="w-4 h-4" />
+                        <span>しょうたとリアルタイム通話する</span>
                       </button>
                       <button
                         type="button"
@@ -912,27 +1032,16 @@ export default function App() {
                         💡 ヒント {hintLevel > 0 ? `${hintLevel}/${dynamicHints.length}` : ''}
                       </button>
                     </div>
-                  ) : (
-                    <div className="flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-2xl bg-orange-50 border-2 border-orange-400 text-xs">
-                      <div className="flex items-center gap-2 min-w-0">
-                        <div className="flex items-center gap-1 h-4 shrink-0">
-                          {[0, 1, 2, 3, 4].map((i) => (
-                            <span key={i} className="wave-bar w-1.5 h-full rounded-full bg-orange-500" />
-                          ))}
-                        </div>
-                        <span className="font-extrabold text-orange-700 truncate">
-                          {liveTranscript || `録音ちゅう…（${recordingSeconds}秒）`}
-                        </span>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => handleStopVoice(null)}
-                        className="btn-pop px-3.5 py-2 rounded-xl text-white font-extrabold border-b-2 shrink-0"
-                        style={{ background: '#f97316', borderColor: '#c2410c' }}
-                      >
-                        話しおわり ✓
-                      </button>
-                    </div>
+                  )}
+
+                  {isLiveActive && (
+                    <button
+                      type="button"
+                      onClick={handleNextHint}
+                      className="btn-pop w-full py-2 px-3 rounded-2xl border-2 border-amber-300 bg-amber-100/80 text-amber-900 text-xs font-extrabold"
+                    >
+                      💡 思いつかないときはヒントを見る {hintLevel > 0 ? `(${hintLevel}/${dynamicHints.length})` : ''}
+                    </button>
                   )}
 
                   <form
@@ -941,7 +1050,7 @@ export default function App() {
                       if (!inputText.trim() || aiThinking) return;
                       const txt = inputText;
                       setInputText('');
-                      sendExplanation({ text: txt, sketchDataUrl: savedSketchUrl });
+                      sendTextOrSketch({ text: txt, sketchDataUrl: savedSketchUrl });
                     }}
                     className="flex items-center gap-2"
                   >
@@ -949,7 +1058,7 @@ export default function App() {
                       type="text"
                       value={inputText}
                       onChange={(e) => setInputText(e.target.value)}
-                      placeholder="文字で入力して教えてあげることもできるよ…"
+                      placeholder="静かな場所では文字で入力して説明もできるよ…"
                       className="flex-1 min-w-0 px-3.5 py-2 rounded-2xl bg-slate-50 border-2 border-slate-200 text-xs text-slate-800 focus:outline-none focus:border-sky-400"
                     />
                     <button
@@ -987,7 +1096,7 @@ export default function App() {
         )}
       </div>
 
-      {/* Dedicated Full-Screen Apple Pencil Sketchpad */}
+      {/* Dedicated Full-Screen Apple Pencil Sketchpad (Live Call Stays Connected!) */}
       <FullScreenSketchModal
         open={sketchOpen}
         onClose={() => setSketchOpen(false)}
@@ -996,17 +1105,37 @@ export default function App() {
         hints={dynamicHints}
         hintLevel={hintLevel}
         onNextHint={handleNextHint}
-        isRecording={isRecording}
-        recordingSeconds={recordingSeconds}
-        onStartVoice={handleStartVoice}
-        onStopVoiceWithSketch={(pngUrl) => handleStopVoice(pngUrl)}
-        onSendSketchOnly={handleSendSketchFromModal}
+        liveState={liveState}
+        liveMuted={liveMuted}
+        onToggleLiveMute={handleToggleLiveMute}
+        onStartLiveCall={handleStartLiveCall}
+        onEndLiveCall={handleEndLiveCallAndSummarize}
+        onSendSketchLive={handleSendSketchLive}
+        onSendSketchOnly={(png) => {
+          if (!png) {
+            showToast('✏️ 先にボードに図をかいてみよう！');
+            return;
+          }
+          setSketchOpen(false);
+          sendTextOrSketch({ sketchDataUrl: png });
+        }}
         onSaveSketchPreview={(pngUrl) => setSavedSketchUrl(pngUrl)}
         initialStrokes={sketchStrokes}
         onStrokesChange={setSketchStrokes}
       />
 
-      {/* Modals */}
+      {/* Post-Call Summary Card Modal */}
+      <SummaryCardModal
+        open={summaryOpen}
+        loading={summaryLoading}
+        summary={summaryData}
+        subject={subject}
+        question={activeQuestion}
+        onSave={handleSaveSummaryCard}
+        onClose={() => setSummaryOpen(false)}
+      />
+
+      {/* Import & Settings Modals */}
       <ImportModal
         open={importOpen}
         onClose={() => setImportOpen(false)}
@@ -1027,6 +1156,7 @@ export default function App() {
         apiKey={apiKey}
         ocrModel={ocrModel}
         chatModel={chatModel}
+        liveVoice={liveVoice}
         availableModels={availableModels}
         autoFallback={autoFallback}
         highAccuracy={highAccuracy}

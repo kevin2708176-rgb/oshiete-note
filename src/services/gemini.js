@@ -407,3 +407,50 @@ export async function analyzeImportedSapixPage({
     })
   });
 }
+
+export async function summarizeLiveConversation({
+  apiKey,
+  model = DEFAULT_CHAT_MODEL,
+  autoFallback = true,
+  subject,
+  question,
+  transcriptLines
+}) {
+  const logText = transcriptLines
+    .map((m) => `${m.role === 'user' ? '子ども（小4）' : 'しょうた'}: ${m.text}`)
+    .join('\n');
+
+  const prompt = `以下は小学4年生がSAPIXの問題（${subject.name} ${subject.code}：${question.title}）について、同級生AI「しょうた」にリアルタイム音声で説明した会話ログです。
+復習ノートと保護者レポート用に、ダラダラした口語を整理して「要点カード」にまとめてください。
+
+【会話ログ】
+${logText || '（音声会話のみ・テキスト記録なし）'}
+
+必ず以下のJSON形式のみで返答してください：
+{
+  "keyPoints": [
+    "今日説明できた要点1（子どもが読んでわかりやすい短い1文）",
+    "今日説明できた要点2",
+    "今日説明できた要点3"
+  ],
+  "hesitationPoint": "ちょっと迷った・次に見直したいポイント（1文）",
+  "stars": 1 | 2 | 3,
+  "parentNote": "保護者向けのほめポイント＆フォロー提案（1〜2文）"
+}`;
+
+  return callGenerateContentWithFallback({
+    apiKey,
+    primaryModel: model,
+    preferTier: 'flash',
+    autoFallback,
+    highAccuracy: false,
+    bodyBuilder: () => ({
+      contents: [{ role: 'user', parts: [{ text: prompt }] }],
+      generationConfig: {
+        temperature: 0.4,
+        responseMimeType: 'application/json'
+      }
+    })
+  });
+}
+
