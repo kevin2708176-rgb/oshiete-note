@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
-import { X, Camera, FileImage, Sparkles } from 'lucide-react';
-import { analyzeImportedSapixImage } from '../services/gemini';
+import { X, Camera, FileImage, Sparkles, KeyRound } from 'lucide-react';
+import { analyzeImportedSapixPage } from '../services/gemini';
 
 function readFileAsDataUrl(file) {
   return new Promise((resolve, reject) => {
@@ -11,7 +11,7 @@ function readFileAsDataUrl(file) {
   });
 }
 
-export default function ImportModal({ open, onClose, onImport, apiKey, model }) {
+export default function ImportModal({ open, onClose, onImport, apiKey, model, onOpenSettings }) {
   const [mode, setMode] = useState('camera');
   const [subject, setSubject] = useState('math');
   const [code, setCode] = useState('41B-15');
@@ -21,6 +21,7 @@ export default function ImportModal({ open, onClose, onImport, apiKey, model }) 
   const [qDataUrl, setQDataUrl] = useState(null);
   const [aDataUrl, setADataUrl] = useState(null);
   const [loading, setLoading] = useState(false);
+  const [errorMsg, setErrorMsg] = useState('');
 
   if (!open) return null;
 
@@ -29,6 +30,7 @@ export default function ImportModal({ open, onClose, onImport, apiKey, model }) 
   const handleQuestionFile = async (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    setErrorMsg('');
     setQFileName(file.name);
     if (file.type.startsWith('image/')) {
       const url = await readFileAsDataUrl(file);
@@ -51,11 +53,13 @@ export default function ImportModal({ open, onClose, onImport, apiKey, model }) 
   };
 
   const handleConfirm = async () => {
+    setErrorMsg('');
     setLoading(true);
-    let aiMeta = null;
+    let parsedPage = null;
+
     if (apiKey && qDataUrl) {
       try {
-        aiMeta = await analyzeImportedSapixImage({
+        parsedPage = await analyzeImportedSapixPage({
           apiKey,
           model,
           problemImage: qDataUrl,
@@ -63,18 +67,59 @@ export default function ImportModal({ open, onClose, onImport, apiKey, model }) 
           subjectName: subjectLabels[subject],
           code: code.trim() || '41B-15'
         });
-      } catch {
-        // Fallback gracefully if Gemini image parse fails
+      } catch (err) {
+        setLoading(false);
+        setErrorMsg(`Gemini 読み取りに失敗しました：${err.message}`);
+        return;
       }
+    } else if (!apiKey && qDataUrl) {
+      // Demo fallback showing multi-question auto-split formatting
+      await new Promise((r) => setTimeout(r, 450));
+      parsedPage = {
+        detectedCode: code.trim() || '41B-15',
+        questions: [
+          {
+            label: '問1',
+            title: '（デモ）写真の1問目を自動再レイアウト',
+            formattedHtml:
+              '※現在はデモモードです。右上の設定から <mark>Gemini APIキー</mark> を入れると、撮ったSAPIXプリントの文字を本物のAIが自動で読み取って <mark>問1・問2・問3</mark> に分けて大きく表示します！',
+            questionHtml: '下の「元のプリント写真を見る」から撮影した画像も確認できます。',
+            conditions: ['B4ページ丸ごと撮影OK', '難字にふりがな自動付与'],
+            plainText: 'デモモード：APIキーを入れると撮影したSAPIX問題を自動で読み取ります。',
+            opener: '写真ありがとう！APIキーを入れると、ぼくがこのプリントの問題をぜんぶ読み取って質問できるようになるよ！',
+            hints: [
+              '【レベル1】まずは問題に出てくる大事な数字に丸をつけてみよう！',
+              '【レベル2】手書きノートを全画面で開いて、線分図や面積図をかいてみよう！',
+              '【レベル3】「まず最初にわかることは…」から話し始めてみよう！'
+            ]
+          },
+          {
+            label: '問2',
+            title: '（デモ）2問目もワンタップで切り替え',
+            formattedHtml:
+              '1枚のB4プリントに複数のもんだいがあるときは、こんなふうに <mark>問1 / 問2 / 問3</mark> のボタンが自動で出てきます。',
+            questionHtml: '1問ずつ大きく表示して、集中して説明しよう！',
+            conditions: ['複数問題の自動分割'],
+            plainText: '2問目のデモ表示です。',
+            opener: '問2もいっしょにやってみよう！どうやって考えたらいい？',
+            hints: [
+              '【レベル1】問1と似ているところを探してみよう！',
+              '【レベル2】条件をメモに書き出してみよう！',
+              '【レベル3】「問1と同じように考えると…」と話してみよう！'
+            ]
+          }
+        ]
+      };
     }
+
     setLoading(false);
     onImport({
       subject,
-      code: code.trim() || '41B-15',
+      code: parsedPage?.detectedCode || code.trim() || '41B-15',
       noEquation,
-      problemImage: qDataUrl,
+      originalImage: qDataUrl,
       answerImage: aDataUrl,
-      aiMeta
+      parsedPage
     });
     onClose();
   };
@@ -84,8 +129,8 @@ export default function ImportModal({ open, onClose, onImport, apiKey, model }) 
       <div className="bg-white border-2 border-indigo-300 rounded-3xl w-full max-w-xl p-4 sm:p-5 space-y-4 max-h-[90vh] overflow-y-auto card-cute">
         <div className="flex items-center justify-between border-b-2 border-dashed border-slate-200 pb-3">
           <div>
-            <h3 className="text-sm sm:text-base font-extrabold text-slate-800">📷 SAPIX 小4プリントをとりこむ</h3>
-            <p className="text-xs text-slate-500">ご自宅の紙テキストをプライベート保存（外部共有されません）</p>
+            <h3 className="text-sm sm:text-base font-extrabold text-slate-800">📷 SAPIX B4プリントを撮影＆自動レイアウト</h3>
+            <p className="text-xs text-slate-500">ページ全体を撮るだけで、Geminiが「問1・問2…」に分けて大きく見やすく整えます</p>
           </div>
           <button
             type="button"
@@ -95,6 +140,28 @@ export default function ImportModal({ open, onClose, onImport, apiKey, model }) 
             <X className="w-4 h-4" />
           </button>
         </div>
+
+        {/* Prominent API Key Status Banner */}
+        {apiKey ? (
+          <div className="px-3.5 py-2 rounded-2xl bg-emerald-50 border-2 border-emerald-200 text-xs font-extrabold text-emerald-700 flex items-center justify-between">
+            <span>✨ Gemini 真AIモード有効（写真の文字認識・自動分割OK）</span>
+          </div>
+        ) : (
+          <div className="px-3.5 py-2.5 rounded-2xl bg-amber-50 border-2 border-amber-300 text-xs flex flex-wrap items-center justify-between gap-2">
+            <span className="font-extrabold text-amber-800">⚠️ 現在デモモード（APIキー未設定）</span>
+            <button
+              type="button"
+              onClick={() => {
+                onClose();
+                onOpenSettings();
+              }}
+              className="px-2.5 py-1 rounded-xl bg-amber-400 text-amber-950 font-extrabold flex items-center gap-1"
+            >
+              <KeyRound className="w-3.5 h-3.5" />
+              APIキーを設定する
+            </button>
+          </div>
+        )}
 
         {/* Mode Toggle */}
         <div className="grid grid-cols-2 gap-2 text-xs">
@@ -107,7 +174,7 @@ export default function ImportModal({ open, onClose, onImport, apiKey, model }) 
             style={mode === 'camera' ? { background: 'linear-gradient(135deg,#0ea5e9,#6366f1)' } : {}}
           >
             <Camera className="w-4 h-4" />
-            カメラ撮影＆トリミング
+            iPadカメラでページ撮影
           </button>
           <button
             type="button"
@@ -118,7 +185,7 @@ export default function ImportModal({ open, onClose, onImport, apiKey, model }) 
             style={mode === 'file' ? { background: 'linear-gradient(135deg,#0ea5e9,#6366f1)' } : {}}
           >
             <FileImage className="w-4 h-4" />
-            PDF / 画像ファイル読込
+            写真ライブラリ / ファイル
           </button>
         </div>
 
@@ -131,16 +198,12 @@ export default function ImportModal({ open, onClose, onImport, apiKey, model }) 
                 {qFileName ? `✓ ${qFileName.slice(0, 12)}` : '未選択'}
               </span>
             </div>
-            <p className="text-slate-500">
-              {mode === 'camera'
-                ? 'iPadカメラでB4プリントの1問だけを撮影します。'
-                : 'スキャン済みの写真やPDFから問題を選びます。'}
-            </p>
+            <p className="text-slate-500">B4プリント全体でも1問だけでもOK！自動で大きく再レイアウトします。</p>
             <label className="btn-pop block text-center py-2 px-3 rounded-xl bg-white border-2 border-sky-200 font-extrabold text-sky-700 cursor-pointer hover:bg-sky-50">
-              <span>{mode === 'camera' ? '📷 カメラで撮影する' : '📄 画像 / PDFを選ぶ'}</span>
+              <span>{mode === 'camera' ? '📷 カメラで撮影する' : '📄 写真を選ぶ'}</span>
               <input
                 type="file"
-                accept={mode === 'camera' ? 'image/*' : 'image/*,.pdf'}
+                accept="image/*"
                 capture={mode === 'camera' ? 'environment' : undefined}
                 onChange={handleQuestionFile}
                 className="hidden"
@@ -156,12 +219,12 @@ export default function ImportModal({ open, onClose, onImport, apiKey, model }) 
               <span>② 解答・解説（任意）</span>
               <span className="text-emerald-600">{aFileName ? '✓ 読込済' : 'おすすめ'}</span>
             </div>
-            <p className="text-slate-500">AIの裏メモ用。SAPIX解法に100%合わせます。</p>
+            <p className="text-slate-500">AIの裏メモ用。SAPIX小4解法＆的確な3段階ヒントを作ります。</p>
             <label className="btn-pop block text-center py-2 px-3 rounded-xl bg-white border-2 border-emerald-200 font-extrabold text-emerald-700 cursor-pointer hover:bg-emerald-50">
               <span>解答ページを撮る / 選ぶ</span>
               <input
                 type="file"
-                accept={mode === 'camera' ? 'image/*' : 'image/*,.pdf'}
+                accept="image/*"
                 capture={mode === 'camera' ? 'environment' : undefined}
                 onChange={handleAnswerFile}
                 className="hidden"
@@ -195,7 +258,7 @@ export default function ImportModal({ open, onClose, onImport, apiKey, model }) 
             </select>
           </label>
           <label className="space-y-1">
-            <span className="text-slate-500 font-bold">テキスト番号</span>
+            <span className="text-slate-500 font-bold">テキスト番号（自動認識可）</span>
             <input
               type="text"
               value={code}
@@ -204,6 +267,12 @@ export default function ImportModal({ open, onClose, onImport, apiKey, model }) 
             />
           </label>
         </div>
+
+        {errorMsg && (
+          <div className="p-3 rounded-2xl bg-rose-50 border-2 border-rose-200 text-xs font-bold text-rose-700">
+            ⚠️ {errorMsg}
+          </div>
+        )}
 
         <div className="flex items-center justify-end gap-2 pt-2 border-t-2 border-dashed border-slate-200">
           <button
@@ -221,7 +290,7 @@ export default function ImportModal({ open, onClose, onImport, apiKey, model }) 
             style={{ background: 'linear-gradient(135deg,#6366f1,#8b5cf6)', borderColor: '#4f46e5' }}
           >
             <Sparkles className="w-3.5 h-3.5" />
-            {loading ? '画像を読みとり中…' : 'この問題で学習をはじめる！'}
+            {loading ? 'Geminiが問題を読み取り・再レイアウト中…' : '読み取って大きく表示する！'}
           </button>
         </div>
       </div>

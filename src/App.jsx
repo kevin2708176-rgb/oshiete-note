@@ -1,10 +1,16 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Settings, Mic, Lightbulb, Send, CheckCircle2 } from 'lucide-react';
+import { Settings, Mic, Lightbulb, Send, CheckCircle2, KeyRound } from 'lucide-react';
 import { INITIAL_SUBJECTS, INITIAL_REVIEW_ITEMS, SUBJECT_LIST } from './data/sapix4th';
 import { askShotaWithGemini } from './services/gemini';
-import { createJapaneseRecognizer, isSpeechRecognitionSupported, speakJapanese } from './services/speech';
+import {
+  startAudioRecording,
+  createJapaneseRecognizer,
+  isSpeechRecognitionSupported,
+  speakJapanese
+} from './services/speech';
 import { NotebookMascot, ShotaAvatar } from './components/ShotaAvatar';
-import DrawingBoard from './components/DrawingBoard';
+import ProblemReader from './components/ProblemReader';
+import FullScreenSketchModal from './components/FullScreenSketchModal';
 import ImportModal from './components/ImportModal';
 import SettingsModal from './components/SettingsModal';
 import ReviewNotebook from './components/ReviewNotebook';
@@ -43,43 +49,54 @@ export default function App() {
   // Modals
   const [importOpen, setImportOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [sketchOpen, setSketchOpen] = useState(false);
+
+  // Active Subject & Question
+  const subject = subjects[currentSubjectId];
+  const activeQuestionIndex = subject.activeQuestionIndex || 0;
+  const activeQuestion = subject.questions[activeQuestionIndex] || subject.questions[0];
 
   // Study Session State
-  const problem = subjects[currentSubjectId];
-  const [messages, setMessages] = useState([{ role: 'ai', text: INITIAL_SUBJECTS.math.opener }]);
+  const [messages, setMessages] = useState([{ role: 'ai', text: INITIAL_SUBJECTS.math.questions[0].opener }]);
   const [mood, setMood] = useState('confused');
   const [moodText, setMoodText] = useState('「うーん、ここむずかしいよ〜」');
   const [step, setStep] = useState(1);
   const [stars, setStars] = useState(1);
-  const [showHint, setShowHint] = useState(false);
-  const [dynamicHint, setDynamicHint] = useState(INITIAL_SUBJECTS.math.hint);
+  const [hintLevel, setHintLevel] = useState(0); // 0 = hidden, 1..3 = progressive levels
+  const [dynamicHints, setDynamicHints] = useState(INITIAL_SUBJECTS.math.questions[0].hints);
   const [lastParentSummary, setLastParentSummary] = useState('');
+  const [lastAudioObjectUrl, setLastAudioObjectUrl] = useState(null);
   const [inputText, setInputText] = useState('');
   const [aiThinking, setAiThinking] = useState(false);
 
-  // Voice recording state
+  // Sketchpad State (persisted per session while working on current question)
+  const [sketchStrokes, setSketchStrokes] = useState([]);
+  const [savedSketchUrl, setSavedSketchUrl] = useState(null);
+
+  // Voice recording state (MediaRecorder + Web Speech fallback)
   const [isRecording, setIsRecording] = useState(false);
+  const [recordingSeconds, setRecordingSeconds] = useState(0);
   const [liveTranscript, setLiveTranscript] = useState('');
-  const recognizerRef = useRef(null);
+  const mediaRecorderRef = useRef(null);
+  const speechRecRef = useRef(null);
+  const recordTimerRef = useRef(null);
 
   // Toast
   const [toast, setToast] = useState('');
   const toastTimerRef = useRef(null);
-
-  const boardRef = useRef(null);
   const chatEndRef = useRef(null);
 
   const showToast = (msg) => {
     setToast(msg);
     clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = setTimeout(() => setToast(''), 2800);
+    toastTimerRef.current = setTimeout(() => setToast(''), 3000);
   };
 
   useEffect(() => {
     try {
       localStorage.setItem(STORAGE_KEYS.reviews, JSON.stringify(reviewItems));
     } catch {
-      // Ignore quota errors
+      // ignore
     }
   }, [reviewItems]);
 
@@ -91,30 +108,64 @@ export default function App() {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages, aiThinking]);
 
-  const switchSubject = (subId, customSubjects = subjects) => {
-    const next = customSubjects[subId];
-    setCurrentSubjectId(subId);
-    setMessages([{ role: 'ai', text: next.opener }]);
+  const resetSessionForQuestion = (q) => {
+    setMessages([{ role: 'ai', text: q.opener }]);
     setMood('confused');
     setMoodText('「うーん、ここむずかしいよ〜」');
     setStep(1);
     setStars(1);
-    setShowHint(false);
-    setDynamicHint(next.hint);
+    setHintLevel(0);
+    setDynamicHints(q.hints || []);
     setLastParentSummary('');
+    setLastAudioObjectUrl(null);
     setInputText('');
+    setSketchStrokes([]);
+    setSavedSketchUrl(null);
   };
 
-  const sendExplanation = async (text, sketchDataUrl = null) => {
-    const trimmed = (text || '').trim();
-    if (!trimmed && !sketchDataUrl) return;
+  const switchSubject = (subId, customSubjects = subjects, qIdx = 0) => {
+    const nextSub = customSubjects[subId];
+    const nextQ = nextSub.questions[qIdx] || nextSub.questions[0];
+    setCurrentSubjectId(subId);
+    setSubjects((prev) => ({
+      ...prev,
+      [subId]: { ...nextSub, activeQuestionIndex: qIdx }
+    }));
+    resetSessionForQuestion(nextQ);
+  };
 
-    const userMsg = {
-      role: 'user',
-      text: trimmed || '（かいた図をしょうたに見せたよ 🎨）'
-    };
-    const nextHistory = [...messages, userMsg];
-    setMessages(nextHistory);
+  const handleSelectQuestion = (qIdx) => {
+    const nextQ = subject.questions[qIdx];
+    if (!nextQ) return;
+    setSubjects((prev) => ({
+      ...prev,
+      [currentSubjectId]: { ...prev[currentSubjectId], activeQuestionIndex: qIdx }
+    }));
+    resetSessionForQuestion(nextQ);
+  };
+
+  const handleNextHint = () => {
+    const total = dynamicHints.length || 3;
+    setHintLevel((lvl) => (lvl < total ? lvl + 1 : total));
+  };
+
+  const sendExplanation = async ({ text = '', audioDataUrl = null, audioObjectUrl = null, sketchDataUrl = null }) => {
+    const trimmed = (text || '').trim();
+    if (!trimmed && !audioDataUrl && !sketchDataUrl) return;
+
+    if (audioObjectUrl) setLastAudioObjectUrl(audioObjectUrl);
+
+    const placeholderText =
+      trimmed ||
+      (audioDataUrl && sketchDataUrl
+        ? '🎙️🎨 （声と手書き図で説明中…）'
+        : audioDataUrl
+        ? '🎙️ （声で説明しました・聞きとり中…）'
+        : '🎨 （手書きの図をしょうたに見せたよ！）');
+
+    const userMsgId = Date.now();
+    const historySnapshot = messages;
+    setMessages((prev) => [...prev, { id: userMsgId, role: 'user', text: placeholderText }]);
     setAiThinking(true);
 
     try {
@@ -122,16 +173,35 @@ export default function App() {
         const res = await askShotaWithGemini({
           apiKey,
           model,
-          problem,
-          history: messages,
-          userText: userMsg.text,
+          subject,
+          question: activeQuestion,
+          history: historySnapshot,
+          userText: trimmed,
+          audioDataUrl,
           sketchDataUrl
         });
+
+        // Replace placeholder with Gemini's exact Japanese audio transcript if present
+        if (res.userTranscript && res.userTranscript.trim()) {
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === userMsgId
+                ? {
+                    ...m,
+                    text: sketchDataUrl ? `🎙️ ${res.userTranscript.trim()}（＋手書き図）` : `🎙️ ${res.userTranscript.trim()}`
+                  }
+                : m
+            )
+          );
+        }
+
         setMood(res.mood || 'thinking');
         setMoodText(res.moodText || '「なるほど〜！」');
         setStep(res.step || Math.min(3, step + 1));
         setStars(res.stars || Math.min(3, stars + 1));
-        if (res.hint) setDynamicHint(res.hint);
+        if (Array.isArray(res.hints) && res.hints.length > 0) {
+          setDynamicHints(res.hints);
+        }
         if (res.summaryForParent) setLastParentSummary(res.summaryForParent);
 
         const aiMsg = { role: 'ai', text: res.reply, mastered: res.stars === 3 };
@@ -141,24 +211,51 @@ export default function App() {
         }
         speakJapanese(res.reply, ttsEnabled);
       } else {
-        // Built-in rich 4th-grade demo engine
-        await new Promise((r) => setTimeout(r, 420));
-        if (sketchDataUrl && !trimmed) {
+        // Demo mode fallback
+        await new Promise((r) => setTimeout(r, 380));
+        if (sketchDataUrl && !trimmed && !audioDataUrl) {
           setMood('thinking');
           setMoodText('「わあ、図があるとわかりやすい！」');
-          const aiMsg = { role: 'ai', text: problem.sketchReaction };
-          setMessages((prev) => [...prev, aiMsg]);
-          speakJapanese(problem.sketchReaction, ttsEnabled);
+          const reaction =
+            activeQuestion.sketchReaction || '図をかいてくれてありがとう！すごくイメージしやすいよ！';
+          setMessages((prev) => [...prev, { role: 'ai', text: reaction }]);
+          speakJapanese(reaction, ttsEnabled);
         } else {
-          const demoIdx = Math.min(step - 1, problem.demoAiFollowups.length - 1);
-          const next = problem.demoAiFollowups[demoIdx];
+          const demoReplies = activeQuestion.demoReplies || ['まず大事な条件を整理して考えるんだよ！'];
+          const demoFollowups = activeQuestion.demoAiFollowups || [
+            {
+              mood: 'thinking',
+              moodText: '「なるほど〜！」',
+              reply: 'おおっ、わかりやすいね！じゃあその次はどう計算すればいいの？',
+              step: 2,
+              stars: 2
+            },
+            {
+              mood: 'aha',
+              moodText: '「あー！わかった！！」',
+              reply: 'スッキリわかったよ！自分の言葉で説明してくれてありがとう！',
+              step: 3,
+              stars: 3,
+              summaryForParent: '自分の言葉で筋道立てて説明できました！'
+            }
+          ];
+
+          // If voice was recorded in demo mode without live transcript, show friendly demo text
+          if (!trimmed && audioDataUrl) {
+            const fallbackText = demoReplies[Math.min(step - 1, demoReplies.length - 1)];
+            setMessages((prev) =>
+              prev.map((m) => (m.id === userMsgId ? { ...m, text: `🎙️ ${fallbackText}` } : m))
+            );
+          }
+
+          const demoIdx = Math.min(step - 1, demoFollowups.length - 1);
+          const next = demoFollowups[demoIdx];
           setMood(next.mood);
           setMoodText(next.moodText);
           setStep(next.step);
           setStars(next.stars);
           if (next.summaryForParent) setLastParentSummary(next.summaryForParent);
-          const aiMsg = { role: 'ai', text: next.reply, mastered: next.stars === 3 };
-          setMessages((prev) => [...prev, aiMsg]);
+          setMessages((prev) => [...prev, { role: 'ai', text: next.reply, mastered: next.stars === 3 }]);
           if (next.stars === 3 && stars < 3) {
             setDailyDone((d) => d + 1);
           }
@@ -169,84 +266,132 @@ export default function App() {
       showToast(`⚠️ ${err.message}`);
       setMessages((prev) => [
         ...prev,
-        { role: 'ai', text: 'ごめんね、通信がうまくいかなかったみたい。APIキーを確認するか、もう一度おしえて！' }
+        {
+          role: 'ai',
+          text: 'ごめんね、通信がうまくいかなかったみたい。APIキーを確認するか、もう一回おしえて！'
+        }
       ]);
     } finally {
       setAiThinking(false);
     }
   };
 
-  const handleStartVoice = () => {
+  // ==================== FIXED ROCK-SOLID IPAD VOICE RECORDING ====================
+  const handleStartVoice = async () => {
+    if (isRecording || aiThinking) return;
     setIsRecording(true);
+    setRecordingSeconds(0);
     setLiveTranscript('');
 
-    if (isSpeechRecognitionSupported()) {
-      const rec = createJapaneseRecognizer({
-        onInterim: (txt) => setLiveTranscript(txt),
-        onFinal: () => {},
-        onError: () => {},
-        onEnd: () => {}
-      });
-      recognizerRef.current = rec;
-      try {
-        rec.start();
-        return;
-      } catch {
-        // Fall through to demo transcript mode
+    clearInterval(recordTimerRef.current);
+    recordTimerRef.current = setInterval(() => {
+      setRecordingSeconds((s) => s + 1);
+    }, 1000);
+
+    // 1. Prefer real MediaRecorder audio capture (rock-solid on iPad Safari, sent directly to Gemini)
+    try {
+      mediaRecorderRef.current = await startAudioRecording();
+    } catch {
+      mediaRecorderRef.current = null;
+      if (apiKey) {
+        showToast('🎤 マイク許可がないため、テキスト/デモ入力に切り替えます');
       }
+    }
+
+    // 2. Also run Web Speech API in demo mode (or for live preview when supported)
+    if (!apiKey && isSpeechRecognitionSupported()) {
+      const rec = createJapaneseRecognizer({
+        onInterim: (txt) => setLiveTranscript(txt)
+      });
+      speechRecRef.current = rec;
+      rec?.start();
     }
   };
 
-  const handleStopVoice = () => {
+  const handleStopVoice = async (overrideSketchUrl = null) => {
+    if (!isRecording) return;
     setIsRecording(false);
-    let spoken = liveTranscript.trim();
-    if (recognizerRef.current) {
+    clearInterval(recordTimerRef.current);
+
+    let audioDataUrl = null;
+    let audioObjectUrl = null;
+    if (mediaRecorderRef.current) {
       try {
-        recognizerRef.current.stop();
-        spoken = spoken || recognizerRef.current.getTranscript();
+        const res = await mediaRecorderRef.current.stop();
+        audioDataUrl = res?.dataUrl || null;
+        audioObjectUrl = res?.objectUrl || null;
       } catch {
         // ignore
       }
-      recognizerRef.current = null;
+      mediaRecorderRef.current = null;
     }
-    if (!spoken) {
-      // Helpful fallback when testing on desktop without mic
-      const demoReply = problem.demoReplies[Math.min(step - 1, problem.demoReplies.length - 1)];
-      spoken = demoReply;
+
+    let spokenText = liveTranscript.trim();
+    if (speechRecRef.current) {
+      try {
+        const t = speechRecRef.current.stop();
+        spokenText = spokenText || t || '';
+      } catch {
+        // ignore
+      }
+      speechRecRef.current = null;
     }
     setLiveTranscript('');
-    const sketch = boardRef.current?.hasDrawing() ? boardRef.current.exportPngDataUrl() : null;
-    sendExplanation(spoken, sketch);
-  };
 
-  const handleShareSketch = (pngDataUrl) => {
-    if (!pngDataUrl) {
-      showToast('✏️ 先に左のボードに図や線をかいてみよう！');
+    const sketchToSend = overrideSketchUrl || savedSketchUrl || null;
+
+    // Close full-screen modal if user finished speaking there
+    if (sketchOpen) setSketchOpen(false);
+
+    if (apiKey && audioDataUrl) {
+      // Best path: send real iPad audio directly to Gemini 2.5 Flash!
+      await sendExplanation({ audioDataUrl, audioObjectUrl, sketchDataUrl: sketchToSend });
       return;
     }
-    sendExplanation('', pngDataUrl);
+
+    if (spokenText) {
+      await sendExplanation({ text: spokenText, audioObjectUrl, sketchDataUrl: sketchToSend });
+      return;
+    }
+
+    // Guaranteed fallback so pressing 「話しおわり」 ALWAYS responds!
+    const demoReplies = activeQuestion.demoReplies || ['まず大事な条件を整理して考えるんだよ！'];
+    const fallback = demoReplies[Math.min(step - 1, demoReplies.length - 1)];
+    if (apiKey && !audioDataUrl) {
+      showToast('🎤 マイク音声が取得できませんでした（Safariのマイク許可を確認してください）');
+    }
+    await sendExplanation({ text: fallback, audioObjectUrl, sketchDataUrl: sketchToSend });
+  };
+
+  const handleSendSketchFromModal = (pngUrl) => {
+    if (!pngUrl) {
+      showToast('✏️ 先にボードに図やメモをかいてみよう！');
+      return;
+    }
+    setSketchOpen(false);
+    sendExplanation({ sketchDataUrl: pngUrl });
   };
 
   const handleSaveToReview = () => {
     const userLines = messages
       .filter((m) => m.role === 'user')
-      .map((m) => m.text)
+      .map((m) => m.text.replace(/^🎙️\s*/, ''))
       .join(' ');
     const newEntry = {
       id: 'r_' + Date.now(),
-      subject: problem.id,
-      code: problem.code,
-      title: problem.title,
+      subject: subject.id,
+      code: subject.code,
+      title: activeQuestion.title,
       date: 'たった今',
       stars,
-      duration: '0:42',
+      duration: recordingSeconds > 0 ? `0:${String(recordingSeconds).padStart(2, '0')}` : '0:40',
       summary: lastParentSummary || 'しょうたに自分の言葉で最後まで説明してクリア！🎉',
-      transcript: userLines || problem.demoReplies[0],
-      audioUrl: null
+      transcript: userLines || (activeQuestion.demoReplies && activeQuestion.demoReplies[0]) || '説明クリア！',
+      audioUrl: lastAudioObjectUrl
     };
 
     setReviewItems((prev) => {
-      const idx = prev.findIndex((r) => r.code === problem.code && r.subject === problem.id);
+      const idx = prev.findIndex((r) => r.code === subject.code && r.title === activeQuestion.title);
       if (idx >= 0) {
         const copy = [...prev];
         copy[idx] = { ...copy[idx], ...newEntry, id: copy[idx].id };
@@ -254,30 +399,50 @@ export default function App() {
       }
       return [newEntry, ...prev];
     });
-    showToast(`✨ ${problem.code} を復習ノートに保存したよ！`);
+    showToast(`✨ ${subject.code} を復習ノートに保存したよ！`);
   };
 
-  const handleImportMaterial = ({ subject, code, noEquation, problemImage, answerImage, aiMeta }) => {
-    const base = subjects[subject];
+  const handleImportMaterial = ({ subject: subId, code, noEquation, originalImage, answerImage, parsedPage }) => {
+    const base = subjects[subId];
+    const parsedQuestions =
+      parsedPage?.questions && parsedPage.questions.length > 0
+        ? parsedPage.questions.map((q, idx) => ({
+            label: q.label || `問${idx + 1}`,
+            title: q.title || `${code} とりこんだ問題`,
+            meta: `${code} ${q.label || `問${idx + 1}`}｜再レイアウト済`,
+            timeGuide: 'めやす：3分',
+            formattedHtml: q.formattedHtml || q.plainText || '',
+            questionHtml: q.questionHtml || '',
+            conditions: q.conditions || [],
+            plainText: q.plainText || '',
+            opener: q.opener || `ねえ、${code}のこの問題、どうやって考えたらいいの？教えて！`,
+            hints:
+              Array.isArray(q.hints) && q.hints.length > 0
+                ? q.hints
+                : [
+                    '【レベル1】問題に出てくる大事な数字や言葉を探してみよう！',
+                    '【レベル2】手書きノートを開いて図や表にまとめてみよう！',
+                    '【レベル3】「最初にわかることは…」から話し始めてみよう！'
+                  ]
+          }))
+        : base.questions;
+
     const updated = {
       ...subjects,
-      [subject]: {
+      [subId]: {
         ...base,
         code,
         noEquation,
-        problemImage: problemImage || base.problemImage,
+        originalImage: originalImage || base.originalImage,
         answerImage: answerImage || base.answerImage,
-        title: aiMeta?.title || `${code} とりこんだ問題`,
-        problemMeta: `${code} SAPIX紙テキスト（プライベート保存）`,
-        problemText: problemImage ? '' : base.problemText,
-        opener: aiMeta?.opener || `ねえ、${code}のこの問題なんだけど、どうやって考えたらいいの？図をかきながら教えて！`,
-        hint: aiMeta?.hint || base.hint
+        activeQuestionIndex: 0,
+        questions: parsedQuestions
       }
     };
     setSubjects(updated);
     setTab('study');
-    switchSubject(subject, updated);
-    showToast(`📷 ${code} をとりこんだよ！しょうたに説明してみよう`);
+    switchSubject(subId, updated, 0);
+    showToast(`✨ ${code} を${parsedQuestions.length}問に分けて大きく表示したよ！`);
   };
 
   const handleSaveSettings = ({ apiKey: k, model: m, ttsEnabled: t }) => {
@@ -287,19 +452,21 @@ export default function App() {
     localStorage.setItem(STORAGE_KEYS.apiKey, k);
     localStorage.setItem(STORAGE_KEYS.model, m);
     localStorage.setItem(STORAGE_KEYS.tts, String(t));
-    showToast(k ? '✨ Gemini AI モードを保存しました！' : '⚙️ 設定を保存しました（デモモード）');
+    showToast(k ? '✨ Gemini 真AIモードを有効にしました！' : '⚙️ 設定を保存しました（デモモード）');
   };
 
   const handleResetDemo = () => {
     setSubjects(INITIAL_SUBJECTS);
     setReviewItems(INITIAL_REVIEW_ITEMS);
     setDailyDone(2);
-    switchSubject('math', INITIAL_SUBJECTS);
+    switchSubject('math', INITIAL_SUBJECTS, 0);
     showToast('🔄 デモデータを初期化しました');
   };
 
   const dailyTarget = 3;
   const ringOffset = 84.82 * (1 - Math.min(dailyDone, dailyTarget) / dailyTarget);
+  const currentHintText =
+    hintLevel > 0 ? dynamicHints[Math.min(hintLevel - 1, dynamicHints.length - 1)] : null;
 
   return (
     <div className="min-h-screen bg-playful text-slate-800">
@@ -314,7 +481,7 @@ export default function App() {
               <NotebookMascot className="w-8 h-8" />
             </div>
             <div className="min-w-0">
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2 flex-wrap">
                 <h1 className="text-base sm:text-lg font-extrabold tracking-tight truncate">おしえて！ノート</h1>
                 <span
                   className="text-xs px-2.5 py-0.5 rounded-full font-extrabold text-white shadow-sm shrink-0"
@@ -322,10 +489,20 @@ export default function App() {
                 >
                   小4・SAPIX
                 </span>
+                {/* Prominent AI Mode Pill */}
+                <button
+                  type="button"
+                  onClick={() => setSettingsOpen(true)}
+                  className={`text-xs px-2.5 py-0.5 rounded-full font-extrabold border flex items-center gap-1 transition ${
+                    apiKey
+                      ? 'bg-emerald-50 border-emerald-300 text-emerald-700'
+                      : 'bg-amber-50 border-amber-300 text-amber-800 hover:bg-amber-100'
+                  }`}
+                >
+                  <KeyRound className="w-3 h-3" />
+                  {apiKey ? 'Gemini 真AI' : 'デモ中・API設定'}
+                </button>
               </div>
-              <p className="text-xs text-slate-500 hidden sm:block">
-                {apiKey ? '✨ Gemini マルチモーダル連携中' : 'となりの「しょうた」に説明して、すっきり理解しよう！'}
-              </p>
             </div>
           </div>
 
@@ -429,7 +606,7 @@ export default function App() {
 
               <div className="flex items-center gap-2 text-xs">
                 <span className="px-2.5 py-1 rounded-xl bg-slate-100 border-2 border-slate-200 font-mono font-extrabold text-slate-700">
-                  {problem.code}
+                  {subject.code}
                 </span>
                 <span
                   className="px-2.5 py-1 rounded-xl font-bold border-2"
@@ -439,15 +616,22 @@ export default function App() {
                     color: '#059669'
                   }}
                 >
-                  {problem.noEquation ? '✨ 解答参照ON・方程式NG' : '問題のみモード'}
+                  {subject.noEquation ? '✨ 解答参照ON・方程式NG' : '問題のみモード'}
                 </span>
               </div>
             </div>
 
-            {/* Split-Screen iPad Workspace */}
+            {/* Clean Split-Screen: Left = Readable Problem + Sketch Launcher, Right = Shota */}
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-3.5 items-stretch">
               <div className="lg:col-span-7 min-w-0">
-                <DrawingBoard ref={boardRef} problem={problem} onShareSketch={handleShareSketch} />
+                <ProblemReader
+                  subject={subject}
+                  activeQuestion={activeQuestion}
+                  activeQuestionIndex={activeQuestionIndex}
+                  onSelectQuestion={handleSelectQuestion}
+                  savedSketchUrl={savedSketchUrl}
+                  onOpenSketchpad={() => setSketchOpen(true)}
+                />
               </div>
 
               {/* Right Pane: Shota Classmate */}
@@ -509,13 +693,13 @@ export default function App() {
                 </div>
 
                 {/* Chat Thread */}
-                <div className="flex-1 space-y-2.5 overflow-y-auto pr-1" style={{ minHeight: 250, maxHeight: 370 }}>
+                <div className="flex-1 space-y-2.5 overflow-y-auto pr-1" style={{ minHeight: 260, maxHeight: 380 }}>
                   {messages.map((m, i) => {
                     const isUser = m.role === 'user';
                     return (
-                      <div key={i} className={`flex msg-pop ${isUser ? 'justify-end' : 'justify-start'}`}>
+                      <div key={m.id || i} className={`flex msg-pop ${isUser ? 'justify-end' : 'justify-start'}`}>
                         <div
-                          className={`max-w-[90%] rounded-2xl px-3.5 py-2.5 text-xs leading-relaxed font-medium shadow-sm ${
+                          className={`max-w-[90%] rounded-2xl px-3.5 py-2.5 text-xs sm:text-sm leading-relaxed font-medium shadow-sm ${
                             isUser
                               ? 'text-white rounded-br-sm'
                               : 'bg-amber-50/40 border-2 border-amber-200 text-slate-800 rounded-bl-sm'
@@ -532,7 +716,7 @@ export default function App() {
                               <button
                                 type="button"
                                 onClick={handleSaveToReview}
-                                className="btn-pop px-3 py-1 rounded-xl text-white font-extrabold border-b-2"
+                                className="btn-pop px-3 py-1 rounded-xl text-white font-extrabold border-b-2 text-xs"
                                 style={{ background: '#10b981', borderColor: '#059669' }}
                               >
                                 復習ノートに保存
@@ -546,21 +730,39 @@ export default function App() {
                   {aiThinking && (
                     <div className="flex justify-start msg-pop">
                       <div className="rounded-2xl px-3.5 py-2 bg-amber-50 border-2 border-amber-200 text-xs font-bold text-amber-700">
-                        しょうたが考えているよ…
+                        しょうたが音声と図を確認しているよ…
                       </div>
                     </div>
                   )}
                   <div ref={chatEndRef} />
                 </div>
 
-                {/* Hint Box */}
-                {showHint && (
-                  <div className="rounded-2xl border-2 border-amber-300 bg-amber-50/80 p-3 text-xs space-y-1">
-                    <div className="font-extrabold text-amber-700 flex items-center gap-1">
-                      <Lightbulb className="w-3.5 h-3.5" />
-                      解答メモからのヒント（方程式なし）
+                {/* 3-Stage Progressive Hint Card */}
+                {currentHintText && (
+                  <div className="rounded-2xl border-2 border-amber-300 bg-amber-50/90 p-3 text-xs space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-extrabold text-amber-800 flex items-center gap-1">
+                        <Lightbulb className="w-3.5 h-3.5" />
+                        ヒント（レベル {hintLevel} / {dynamicHints.length}）
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setHintLevel(0)}
+                        className="text-amber-700 font-bold hover:underline"
+                      >
+                        とじる
+                      </button>
                     </div>
-                    <p className="text-slate-700 font-medium leading-relaxed">{dynamicHint}</p>
+                    <p className="text-slate-800 font-bold leading-relaxed">{currentHintText}</p>
+                    {hintLevel < dynamicHints.length && (
+                      <button
+                        type="button"
+                        onClick={handleNextHint}
+                        className="btn-pop px-3 py-1 rounded-xl bg-amber-400 text-amber-950 font-extrabold text-xs"
+                      >
+                        もうすこし詳しく見る（{hintLevel + 1}/{dynamicHints.length}）→
+                      </button>
+                    )}
                   </div>
                 )}
 
@@ -580,10 +782,10 @@ export default function App() {
                       </button>
                       <button
                         type="button"
-                        onClick={() => setShowHint((v) => !v)}
-                        className="btn-pop py-3 px-3.5 rounded-2xl border-2 border-amber-300 bg-amber-100/70 text-amber-800 text-xs font-extrabold whitespace-nowrap shadow-sm"
+                        onClick={handleNextHint}
+                        className="btn-pop py-3 px-3.5 rounded-2xl border-2 border-amber-300 bg-amber-100/80 text-amber-900 text-xs font-extrabold whitespace-nowrap shadow-sm"
                       >
-                        💡 ヒント
+                        💡 ヒント {hintLevel > 0 ? `${hintLevel}/${dynamicHints.length}` : ''}
                       </button>
                     </div>
                   ) : (
@@ -595,13 +797,13 @@ export default function App() {
                           ))}
                         </div>
                         <span className="font-extrabold text-orange-700 truncate">
-                          {liveTranscript || 'しょうたが聞いてるよ…'}
+                          {liveTranscript || `録音ちゅう…（${recordingSeconds}秒）`}
                         </span>
                       </div>
                       <button
                         type="button"
-                        onClick={handleStopVoice}
-                        className="btn-pop px-3 py-1.5 rounded-xl text-white font-extrabold border-b-2 shrink-0"
+                        onClick={() => handleStopVoice(null)}
+                        className="btn-pop px-3.5 py-2 rounded-xl text-white font-extrabold border-b-2 shrink-0"
                         style={{ background: '#f97316', borderColor: '#c2410c' }}
                       >
                         話しおわり ✓
@@ -615,8 +817,7 @@ export default function App() {
                       if (!inputText.trim() || aiThinking) return;
                       const txt = inputText;
                       setInputText('');
-                      const sketch = boardRef.current?.hasDrawing() ? boardRef.current.exportPngDataUrl() : null;
-                      sendExplanation(txt, sketch);
+                      sendExplanation({ text: txt, sketchDataUrl: savedSketchUrl });
                     }}
                     className="flex items-center gap-2"
                   >
@@ -662,6 +863,25 @@ export default function App() {
         )}
       </div>
 
+      {/* Dedicated Full-Screen Apple Pencil Sketchpad */}
+      <FullScreenSketchModal
+        open={sketchOpen}
+        onClose={() => setSketchOpen(false)}
+        subject={subject}
+        question={activeQuestion}
+        hints={dynamicHints}
+        hintLevel={hintLevel}
+        onNextHint={handleNextHint}
+        isRecording={isRecording}
+        recordingSeconds={recordingSeconds}
+        onStartVoice={handleStartVoice}
+        onStopVoiceWithSketch={(pngUrl) => handleStopVoice(pngUrl)}
+        onSendSketchOnly={handleSendSketchFromModal}
+        onSaveSketchPreview={(pngUrl) => setSavedSketchUrl(pngUrl)}
+        initialStrokes={sketchStrokes}
+        onStrokesChange={setSketchStrokes}
+      />
+
       {/* Modals */}
       <ImportModal
         open={importOpen}
@@ -669,6 +889,7 @@ export default function App() {
         onImport={handleImportMaterial}
         apiKey={apiKey}
         model={model}
+        onOpenSettings={() => setSettingsOpen(true)}
       />
 
       <SettingsModal

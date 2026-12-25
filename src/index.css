@@ -99,3 +99,18 @@
   -ms-overflow-style: none;
   scrollbar-width: none;
 }
+
+.problem-readable mark {
+  background: rgba(254, 240, 138, 0.75);
+  color: #0f172a;
+  padding: 0.08em 0.35em;
+  border-radius: 0.45rem;
+  font-weight: 800;
+}
+
+.problem-readable ruby rt {
+  font-size: 0.62em;
+  font-weight: 700;
+  color: #64748b;
+}
+
