@@ -1,0 +1,695 @@
+import React, { useEffect, useRef, useState } from 'react';
+import { Settings, Mic, Lightbulb, Send, CheckCircle2 } from 'lucide-react';
+import { INITIAL_SUBJECTS, INITIAL_REVIEW_ITEMS, SUBJECT_LIST } from './data/sapix4th';
+import { askShotaWithGemini } from './services/gemini';
+import { createJapaneseRecognizer, isSpeechRecognitionSupported, speakJapanese } from './services/speech';
+import { NotebookMascot, ShotaAvatar } from './components/ShotaAvatar';
+import DrawingBoard from './components/DrawingBoard';
+import ImportModal from './components/ImportModal';
+import SettingsModal from './components/SettingsModal';
+import ReviewNotebook from './components/ReviewNotebook';
+import ParentReport from './components/ParentReport';
+
+const STORAGE_KEYS = {
+  apiKey: 'oshiete_gemini_api_key',
+  model: 'oshiete_gemini_model',
+  tts: 'oshiete_tts_enabled',
+  reviews: 'oshiete_review_items_v1',
+  dailyDone: 'oshiete_daily_done_v1'
+};
+
+export default function App() {
+  const [tab, setTab] = useState('study');
+  const [subjects, setSubjects] = useState(INITIAL_SUBJECTS);
+  const [currentSubjectId, setCurrentSubjectId] = useState('math');
+  const [reviewItems, setReviewItems] = useState(() => {
+    try {
+      const saved = localStorage.getItem(STORAGE_KEYS.reviews);
+      return saved ? JSON.parse(saved) : INITIAL_REVIEW_ITEMS;
+    } catch {
+      return INITIAL_REVIEW_ITEMS;
+    }
+  });
+  const [dailyDone, setDailyDone] = useState(() => {
+    const saved = Number(localStorage.getItem(STORAGE_KEYS.dailyDone));
+    return Number.isFinite(saved) && saved > 0 ? saved : 2;
+  });
+
+  // Settings
+  const [apiKey, setApiKey] = useState(() => localStorage.getItem(STORAGE_KEYS.apiKey) || '');
+  const [model, setModel] = useState(() => localStorage.getItem(STORAGE_KEYS.model) || 'gemini-2.5-flash');
+  const [ttsEnabled, setTtsEnabled] = useState(() => localStorage.getItem(STORAGE_KEYS.tts) !== 'false');
+
+  // Modals
+  const [importOpen, setImportOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+
+  // Study Session State
+  const problem = subjects[currentSubjectId];
+  const [messages, setMessages] = useState([{ role: 'ai', text: INITIAL_SUBJECTS.math.opener }]);
+  const [mood, setMood] = useState('confused');
+  const [moodText, setMoodText] = useState('「うーん、ここむずかしいよ〜」');
+  const [step, setStep] = useState(1);
+  const [stars, setStars] = useState(1);
+  const [showHint, setShowHint] = useState(false);
+  const [dynamicHint, setDynamicHint] = useState(INITIAL_SUBJECTS.math.hint);
+  const [lastParentSummary, setLastParentSummary] = useState('');
+  const [inputText, setInputText] = useState('');
+  const [aiThinking, setAiThinking] = useState(false);
+
+  // Voice recording state
+  const [isRecording, setIsRecording] = useState(false);
+  const [liveTranscript, setLiveTranscript] = useState('');
+  const recognizerRef = useRef(null);
+
+  // Toast
+  const [toast, setToast] = useState('');
+  const toastTimerRef = useRef(null);
+
+  const boardRef = useRef(null);
+  const chatEndRef = useRef(null);
+
+  const showToast = (msg) => {
+    setToast(msg);
+    clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => setToast(''), 2800);
+  };
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEYS.reviews, JSON.stringify(reviewItems));
+    } catch {
+      // Ignore quota errors
+    }
+  }, [reviewItems]);
+
+  useEffect(() => {
+    localStorage.setItem(STORAGE_KEYS.dailyDone, String(dailyDone));
+  }, [dailyDone]);
+
+  useEffect(() => {
+    chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [messages, aiThinking]);
+
+  const switchSubject = (subId, customSubjects = subjects) => {
+    const next = customSubjects[subId];
+    setCurrentSubjectId(subId);
+    setMessages([{ role: 'ai', text: next.opener }]);
+    setMood('confused');
+    setMoodText('「うーん、ここむずかしいよ〜」');
+    setStep(1);
+    setStars(1);
+    setShowHint(false);
+    setDynamicHint(next.hint);
+    setLastParentSummary('');
+    setInputText('');
+  };
+
+  const sendExplanation = async (text, sketchDataUrl = null) => {
+    const trimmed = (text || '').trim();
+    if (!trimmed && !sketchDataUrl) return;
+
+    const userMsg = {
+      role: 'user',
+      text: trimmed || '（かいた図をしょうたに見せたよ 🎨）'
+    };
+    const nextHistory = [...messages, userMsg];
+    setMessages(nextHistory);
+    setAiThinking(true);
+
+    try {
+      if (apiKey) {
+        const res = await askShotaWithGemini({
+          apiKey,
+          model,
+          problem,
+          history: messages,
+          userText: userMsg.text,
+          sketchDataUrl
+        });
+        setMood(res.mood || 'thinking');
+        setMoodText(res.moodText || '「なるほど〜！」');
+        setStep(res.step || Math.min(3, step + 1));
+        setStars(res.stars || Math.min(3, stars + 1));
+        if (res.hint) setDynamicHint(res.hint);
+        if (res.summaryForParent) setLastParentSummary(res.summaryForParent);
+
+        const aiMsg = { role: 'ai', text: res.reply, mastered: res.stars === 3 };
+        setMessages((prev) => [...prev, aiMsg]);
+        if (res.stars === 3 && stars < 3) {
+          setDailyDone((d) => d + 1);
+        }
+        speakJapanese(res.reply, ttsEnabled);
+      } else {
+        // Built-in rich 4th-grade demo engine
+        await new Promise((r) => setTimeout(r, 420));
+        if (sketchDataUrl && !trimmed) {
+          setMood('thinking');
+          setMoodText('「わあ、図があるとわかりやすい！」');
+          const aiMsg = { role: 'ai', text: problem.sketchReaction };
+          setMessages((prev) => [...prev, aiMsg]);
+          speakJapanese(problem.sketchReaction, ttsEnabled);
+        } else {
+          const demoIdx = Math.min(step - 1, problem.demoAiFollowups.length - 1);
+          const next = problem.demoAiFollowups[demoIdx];
+          setMood(next.mood);
+          setMoodText(next.moodText);
+          setStep(next.step);
+          setStars(next.stars);
+          if (next.summaryForParent) setLastParentSummary(next.summaryForParent);
+          const aiMsg = { role: 'ai', text: next.reply, mastered: next.stars === 3 };
+          setMessages((prev) => [...prev, aiMsg]);
+          if (next.stars === 3 && stars < 3) {
+            setDailyDone((d) => d + 1);
+          }
+          speakJapanese(next.reply, ttsEnabled);
+        }
+      }
+    } catch (err) {
+      showToast(`⚠️ ${err.message}`);
+      setMessages((prev) => [
+        ...prev,
+        { role: 'ai', text: 'ごめんね、通信がうまくいかなかったみたい。APIキーを確認するか、もう一度おしえて！' }
+      ]);
+    } finally {
+      setAiThinking(false);
+    }
+  };
+
+  const handleStartVoice = () => {
+    setIsRecording(true);
+    setLiveTranscript('');
+
+    if (isSpeechRecognitionSupported()) {
+      const rec = createJapaneseRecognizer({
+        onInterim: (txt) => setLiveTranscript(txt),
+        onFinal: () => {},
+        onError: () => {},
+        onEnd: () => {}
+      });
+      recognizerRef.current = rec;
+      try {
+        rec.start();
+        return;
+      } catch {
+        // Fall through to demo transcript mode
+      }
+    }
+  };
+
+  const handleStopVoice = () => {
+    setIsRecording(false);
+    let spoken = liveTranscript.trim();
+    if (recognizerRef.current) {
+      try {
+        recognizerRef.current.stop();
+        spoken = spoken || recognizerRef.current.getTranscript();
+      } catch {
+        // ignore
+      }
+      recognizerRef.current = null;
+    }
+    if (!spoken) {
+      // Helpful fallback when testing on desktop without mic
+      const demoReply = problem.demoReplies[Math.min(step - 1, problem.demoReplies.length - 1)];
+      spoken = demoReply;
+    }
+    setLiveTranscript('');
+    const sketch = boardRef.current?.hasDrawing() ? boardRef.current.exportPngDataUrl() : null;
+    sendExplanation(spoken, sketch);
+  };
+
+  const handleShareSketch = (pngDataUrl) => {
+    if (!pngDataUrl) {
+      showToast('✏️ 先に左のボードに図や線をかいてみよう！');
+      return;
+    }
+    sendExplanation('', pngDataUrl);
+  };
+
+  const handleSaveToReview = () => {
+    const userLines = messages
+      .filter((m) => m.role === 'user')
+      .map((m) => m.text)
+      .join(' ');
+    const newEntry = {
+      id: 'r_' + Date.now(),
+      subject: problem.id,
+      code: problem.code,
+      title: problem.title,
+      date: 'たった今',
+      stars,
+      duration: '0:42',
+      summary: lastParentSummary || 'しょうたに自分の言葉で最後まで説明してクリア！🎉',
+      transcript: userLines || problem.demoReplies[0],
+      audioUrl: null
+    };
+
+    setReviewItems((prev) => {
+      const idx = prev.findIndex((r) => r.code === problem.code && r.subject === problem.id);
+      if (idx >= 0) {
+        const copy = [...prev];
+        copy[idx] = { ...copy[idx], ...newEntry, id: copy[idx].id };
+        return copy;
+      }
+      return [newEntry, ...prev];
+    });
+    showToast(`✨ ${problem.code} を復習ノートに保存したよ！`);
+  };
+
+  const handleImportMaterial = ({ subject, code, noEquation, problemImage, answerImage, aiMeta }) => {
+    const base = subjects[subject];
+    const updated = {
+      ...subjects,
+      [subject]: {
+        ...base,
+        code,
+        noEquation,
+        problemImage: problemImage || base.problemImage,
+        answerImage: answerImage || base.answerImage,
+        title: aiMeta?.title || `${code} とりこんだ問題`,
+        problemMeta: `${code} SAPIX紙テキスト（プライベート保存）`,
+        problemText: problemImage ? '' : base.problemText,
+        opener: aiMeta?.opener || `ねえ、${code}のこの問題なんだけど、どうやって考えたらいいの？図をかきながら教えて！`,
+        hint: aiMeta?.hint || base.hint
+      }
+    };
+    setSubjects(updated);
+    setTab('study');
+    switchSubject(subject, updated);
+    showToast(`📷 ${code} をとりこんだよ！しょうたに説明してみよう`);
+  };
+
+  const handleSaveSettings = ({ apiKey: k, model: m, ttsEnabled: t }) => {
+    setApiKey(k);
+    setModel(m);
+    setTtsEnabled(t);
+    localStorage.setItem(STORAGE_KEYS.apiKey, k);
+    localStorage.setItem(STORAGE_KEYS.model, m);
+    localStorage.setItem(STORAGE_KEYS.tts, String(t));
+    showToast(k ? '✨ Gemini AI モードを保存しました！' : '⚙️ 設定を保存しました（デモモード）');
+  };
+
+  const handleResetDemo = () => {
+    setSubjects(INITIAL_SUBJECTS);
+    setReviewItems(INITIAL_REVIEW_ITEMS);
+    setDailyDone(2);
+    switchSubject('math', INITIAL_SUBJECTS);
+    showToast('🔄 デモデータを初期化しました');
+  };
+
+  const dailyTarget = 3;
+  const ringOffset = 84.82 * (1 - Math.min(dailyDone, dailyTarget) / dailyTarget);
+
+  return (
+    <div className="min-h-screen bg-playful text-slate-800">
+      <div className="max-w-7xl mx-auto p-3 sm:p-4 space-y-3.5">
+        {/* Top iPad Navigation Bar */}
+        <header className="bg-white border-2 border-sky-200 rounded-3xl px-3.5 sm:px-5 py-2.5 flex flex-wrap items-center justify-between gap-3 card-cute">
+          <div className="flex items-center gap-3 min-w-0">
+            <div
+              className="w-11 h-11 rounded-2xl flex items-center justify-center shrink-0 shadow-sm border-b-4"
+              style={{ background: 'linear-gradient(135deg,#38bdf8,#6366f1)', borderColor: '#4338ca' }}
+            >
+              <NotebookMascot className="w-8 h-8" />
+            </div>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <h1 className="text-base sm:text-lg font-extrabold tracking-tight truncate">おしえて！ノート</h1>
+                <span
+                  className="text-xs px-2.5 py-0.5 rounded-full font-extrabold text-white shadow-sm shrink-0"
+                  style={{ background: 'linear-gradient(90deg,#f97316,#f59e0b)' }}
+                >
+                  小4・SAPIX
+                </span>
+              </div>
+              <p className="text-xs text-slate-500 hidden sm:block">
+                {apiKey ? '✨ Gemini マルチモーダル連携中' : 'となりの「しょうた」に説明して、すっきり理解しよう！'}
+              </p>
+            </div>
+          </div>
+
+          {/* 3-Tab Switcher */}
+          <nav className="flex items-center bg-slate-100 border-2 border-slate-200 rounded-2xl p-1 gap-1 overflow-x-auto no-scrollbar max-w-full">
+            {[
+              { id: 'study', label: '✏️ 学習（まなぶ）' },
+              { id: 'review', label: '🎧 復習ノート' },
+              { id: 'parent', label: '📊 保護者レポート' }
+            ].map((t) => {
+              const active = tab === t.id;
+              return (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => setTab(t.id)}
+                  className={`px-3.5 py-1.5 rounded-xl text-xs font-extrabold transition whitespace-nowrap ${
+                    active ? 'text-white shadow-sm' : 'text-slate-500 hover:text-slate-800'
+                  }`}
+                  style={active ? { background: 'linear-gradient(135deg,#0ea5e9,#6366f1)' } : {}}
+                >
+                  {t.label}
+                </button>
+              );
+            })}
+          </nav>
+
+          {/* Right Controls */}
+          <div className="flex items-center gap-2 shrink-0">
+            <div className="flex items-center gap-2 px-3 py-1 rounded-2xl bg-amber-50/70 border-2 border-amber-300/80">
+              <svg className="w-8 h-8 -rotate-90" viewBox="0 0 36 36">
+                <circle cx="18" cy="18" r="13.5" fill="none" stroke="rgba(245,158,11,0.22)" strokeWidth="4.5" />
+                <circle
+                  cx="18"
+                  cy="18"
+                  r="13.5"
+                  fill="none"
+                  stroke="#f59e0b"
+                  strokeWidth="4.5"
+                  strokeLinecap="round"
+                  strokeDasharray="84.82"
+                  strokeDashoffset={ringOffset.toFixed(2)}
+                />
+              </svg>
+              <div className="leading-tight">
+                <div className="text-xs font-extrabold tabular-nums">
+                  今日 {dailyDone}/{dailyTarget}問
+                </div>
+                <div className="text-xs font-bold text-amber-600">
+                  {dailyDone >= dailyTarget ? '🎉 目標クリア！' : `あと${dailyTarget - dailyDone}問！`}
+                </div>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setImportOpen(true)}
+              className="btn-pop px-3.5 py-2 rounded-2xl text-white text-xs font-extrabold border-b-4 flex items-center gap-1.5 whitespace-nowrap shadow-sm"
+              style={{ background: 'linear-gradient(135deg,#6366f1,#8b5cf6)', borderColor: '#4f46e5' }}
+            >
+              <span>📷</span>
+              <span>教材をとりこむ</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setSettingsOpen(true)}
+              title="AI・音声設定"
+              className="btn-pop w-10 h-10 rounded-2xl bg-slate-100 border-2 border-slate-200 flex items-center justify-center text-slate-600 hover:bg-slate-200/70"
+            >
+              <Settings className="w-4 h-4" />
+            </button>
+          </div>
+        </header>
+
+        {/* ==================== TAB 1: STUDY ==================== */}
+        {tab === 'study' && (
+          <section className="space-y-3.5">
+            {/* Subject Switcher */}
+            <div className="bg-white border-2 border-slate-200 rounded-3xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 card-cute">
+              <div className="flex items-center gap-2 overflow-x-auto no-scrollbar">
+                {SUBJECT_LIST.map((id) => {
+                  const s = subjects[id];
+                  const active = id === currentSubjectId;
+                  return (
+                    <button
+                      key={id}
+                      type="button"
+                      onClick={() => switchSubject(id)}
+                      className={`btn-pop px-3.5 py-1.5 rounded-2xl text-xs font-extrabold border-2 transition whitespace-nowrap flex items-center gap-1.5 ${
+                        active ? 'text-white border-transparent shadow-sm' : 'bg-slate-50 text-slate-700 border-slate-200'
+                      }`}
+                      style={active ? { background: s.grad } : {}}
+                    >
+                      <span>{s.emoji}</span>
+                      <span>{s.name}</span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="flex items-center gap-2 text-xs">
+                <span className="px-2.5 py-1 rounded-xl bg-slate-100 border-2 border-slate-200 font-mono font-extrabold text-slate-700">
+                  {problem.code}
+                </span>
+                <span
+                  className="px-2.5 py-1 rounded-xl font-bold border-2"
+                  style={{
+                    background: 'rgba(16,185,129,0.12)',
+                    borderColor: 'rgba(16,185,129,0.35)',
+                    color: '#059669'
+                  }}
+                >
+                  {problem.noEquation ? '✨ 解答参照ON・方程式NG' : '問題のみモード'}
+                </span>
+              </div>
+            </div>
+
+            {/* Split-Screen iPad Workspace */}
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-3.5 items-stretch">
+              <div className="lg:col-span-7 min-w-0">
+                <DrawingBoard ref={boardRef} problem={problem} onShareSketch={handleShareSketch} />
+              </div>
+
+              {/* Right Pane: Shota Classmate */}
+              <div className="lg:col-span-5 bg-white border-2 border-amber-200 rounded-3xl p-3.5 sm:p-4 flex flex-col gap-3 min-w-0 card-cute">
+                <div className="flex items-center justify-between gap-2 pb-2.5 border-b-2 border-dashed border-slate-200">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div
+                      className="avatar-bob w-14 h-14 rounded-2xl border-2 border-amber-300 flex items-center justify-center shrink-0 shadow-sm"
+                      style={{ background: 'linear-gradient(135deg,#fef3c7,#fde68a)' }}
+                    >
+                      <ShotaAvatar mood={mood} />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-base font-extrabold text-slate-800">しょうた</span>
+                        <span className="text-xs px-2 py-0.5 rounded-full font-bold text-amber-800 bg-amber-100 border border-amber-300">
+                          4年・となりの席
+                        </span>
+                      </div>
+                      <div className="text-xs font-bold text-slate-500 truncate mt-0.5">{moodText}</div>
+                    </div>
+                  </div>
+                  <div className="text-right shrink-0 px-2.5 py-1 rounded-2xl bg-amber-50 border-2 border-amber-200">
+                    <div className="text-base tracking-wider text-amber-500">
+                      {'★'.repeat(stars)}
+                      {'☆'.repeat(3 - stars)}
+                    </div>
+                    <div className="text-xs font-bold text-slate-500">
+                      {stars === 3 ? 'クリア！🎉' : stars === 2 ? 'あと少し！' : '説明ちゅう'}
+                    </div>
+                  </div>
+                </div>
+
+                {/* 3-Step Pills */}
+                <div className="grid grid-cols-3 gap-1.5 text-center text-xs">
+                  {[
+                    { n: 1, label: '① 説明する' },
+                    { n: 2, label: '② 質問に答える' },
+                    { n: 3, label: '③ クリア！' }
+                  ].map((st) => {
+                    const isDone = step > st.n || (st.n === 3 && stars === 3);
+                    const isActive = step === st.n && !isDone;
+                    return (
+                      <div
+                        key={st.n}
+                        className="py-1.5 px-2 rounded-xl border-2 font-extrabold"
+                        style={
+                          isDone
+                            ? { background: 'rgba(16,185,129,0.14)', borderColor: '#34d399', color: '#059669' }
+                            : isActive
+                            ? { background: 'rgba(249,115,22,0.12)', borderColor: '#fb923c', color: '#ea580c' }
+                            : { background: '#f8fafc', borderColor: '#e2e8f0', color: '#94a3b8' }
+                        }
+                      >
+                        {st.label}
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {/* Chat Thread */}
+                <div className="flex-1 space-y-2.5 overflow-y-auto pr-1" style={{ minHeight: 250, maxHeight: 370 }}>
+                  {messages.map((m, i) => {
+                    const isUser = m.role === 'user';
+                    return (
+                      <div key={i} className={`flex msg-pop ${isUser ? 'justify-end' : 'justify-start'}`}>
+                        <div
+                          className={`max-w-[90%] rounded-2xl px-3.5 py-2.5 text-xs leading-relaxed font-medium shadow-sm ${
+                            isUser
+                              ? 'text-white rounded-br-sm'
+                              : 'bg-amber-50/40 border-2 border-amber-200 text-slate-800 rounded-bl-sm'
+                          }`}
+                          style={isUser ? { background: 'linear-gradient(135deg,#0ea5e9,#6366f1)' } : {}}
+                        >
+                          <div>{m.text}</div>
+                          {m.mastered && (
+                            <div className="mt-2.5 pt-2 border-t-2 border-dashed border-amber-200 flex flex-wrap items-center justify-between gap-2">
+                              <span className="font-extrabold text-emerald-600 flex items-center gap-1">
+                                <CheckCircle2 className="w-3.5 h-3.5" />
+                                ★★★ 説明クリア！
+                              </span>
+                              <button
+                                type="button"
+                                onClick={handleSaveToReview}
+                                className="btn-pop px-3 py-1 rounded-xl text-white font-extrabold border-b-2"
+                                style={{ background: '#10b981', borderColor: '#059669' }}
+                              >
+                                復習ノートに保存
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                  {aiThinking && (
+                    <div className="flex justify-start msg-pop">
+                      <div className="rounded-2xl px-3.5 py-2 bg-amber-50 border-2 border-amber-200 text-xs font-bold text-amber-700">
+                        しょうたが考えているよ…
+                      </div>
+                    </div>
+                  )}
+                  <div ref={chatEndRef} />
+                </div>
+
+                {/* Hint Box */}
+                {showHint && (
+                  <div className="rounded-2xl border-2 border-amber-300 bg-amber-50/80 p-3 text-xs space-y-1">
+                    <div className="font-extrabold text-amber-700 flex items-center gap-1">
+                      <Lightbulb className="w-3.5 h-3.5" />
+                      解答メモからのヒント（方程式なし）
+                    </div>
+                    <p className="text-slate-700 font-medium leading-relaxed">{dynamicHint}</p>
+                  </div>
+                )}
+
+                {/* Voice + Text Controls */}
+                <div className="space-y-2 pt-2 border-t-2 border-dashed border-slate-200">
+                  {!isRecording ? (
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={aiThinking}
+                        onClick={handleStartVoice}
+                        className="btn-pop flex-1 py-3 px-4 rounded-2xl text-white text-xs sm:text-sm font-extrabold border-b-4 flex items-center justify-center gap-2 shadow-sm disabled:opacity-60"
+                        style={{ background: 'linear-gradient(135deg,#f97316,#fb923c)', borderColor: '#c2410c' }}
+                      >
+                        <Mic className="w-4 h-4" />
+                        <span>おして話す（声で説明しよう！）</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setShowHint((v) => !v)}
+                        className="btn-pop py-3 px-3.5 rounded-2xl border-2 border-amber-300 bg-amber-100/70 text-amber-800 text-xs font-extrabold whitespace-nowrap shadow-sm"
+                      >
+                        💡 ヒント
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-2xl bg-orange-50 border-2 border-orange-400 text-xs">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <div className="flex items-center gap-1 h-4 shrink-0">
+                          {[0, 1, 2, 3, 4].map((i) => (
+                            <span key={i} className="wave-bar w-1.5 h-full rounded-full bg-orange-500" />
+                          ))}
+                        </div>
+                        <span className="font-extrabold text-orange-700 truncate">
+                          {liveTranscript || 'しょうたが聞いてるよ…'}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={handleStopVoice}
+                        className="btn-pop px-3 py-1.5 rounded-xl text-white font-extrabold border-b-2 shrink-0"
+                        style={{ background: '#f97316', borderColor: '#c2410c' }}
+                      >
+                        話しおわり ✓
+                      </button>
+                    </div>
+                  )}
+
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      if (!inputText.trim() || aiThinking) return;
+                      const txt = inputText;
+                      setInputText('');
+                      const sketch = boardRef.current?.hasDrawing() ? boardRef.current.exportPngDataUrl() : null;
+                      sendExplanation(txt, sketch);
+                    }}
+                    className="flex items-center gap-2"
+                  >
+                    <input
+                      type="text"
+                      value={inputText}
+                      onChange={(e) => setInputText(e.target.value)}
+                      placeholder="文字で入力して教えてあげることもできるよ…"
+                      className="flex-1 min-w-0 px-3.5 py-2 rounded-2xl bg-slate-50 border-2 border-slate-200 text-xs text-slate-800 focus:outline-none focus:border-sky-400"
+                    />
+                    <button
+                      type="submit"
+                      disabled={aiThinking}
+                      className="btn-pop px-3.5 py-2 rounded-2xl bg-slate-100 text-slate-700 border-2 border-slate-200 text-xs font-extrabold flex items-center gap-1 hover:bg-slate-200/70 disabled:opacity-50"
+                    >
+                      <Send className="w-3.5 h-3.5" />
+                      送信
+                    </button>
+                  </form>
+                </div>
+              </div>
+            </div>
+          </section>
+        )}
+
+        {/* ==================== TAB 2: REVIEW NOTEBOOK ==================== */}
+        {tab === 'review' && (
+          <ReviewNotebook
+            items={reviewItems}
+            subjects={subjects}
+            onReStudy={(subId) => {
+              setTab('study');
+              switchSubject(subId);
+              showToast('✏️ もう一回しょうたに説明してみよう！');
+            }}
+            onToast={showToast}
+          />
+        )}
+
+        {/* ==================== TAB 3: PARENT REPORT ==================== */}
+        {tab === 'parent' && (
+          <ParentReport reviewItems={reviewItems} dailyDone={dailyDone} onToast={showToast} />
+        )}
+      </div>
+
+      {/* Modals */}
+      <ImportModal
+        open={importOpen}
+        onClose={() => setImportOpen(false)}
+        onImport={handleImportMaterial}
+        apiKey={apiKey}
+        model={model}
+      />
+
+      <SettingsModal
+        open={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        apiKey={apiKey}
+        model={model}
+        ttsEnabled={ttsEnabled}
+        onSave={handleSaveSettings}
+        onResetDemo={handleResetDemo}
+      />
+
+      {/* Toast */}
+      {toast && (
+        <div
+          className="fixed bottom-4 right-4 z-50 px-4 py-2.5 rounded-2xl text-white text-xs font-extrabold shadow-lg msg-pop"
+          style={{ background: 'linear-gradient(135deg,#0f172a,#334155)' }}
+        >
+          {toast}
+        </div>
+      )}
+    </div>
+  );
+}
