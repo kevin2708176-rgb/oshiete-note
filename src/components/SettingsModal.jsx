@@ -10,6 +10,7 @@ export default function SettingsModal({
   ocrModel,
   chatModel,
   liveVoice,
+  teacherVoice,
   availableModels,
   autoFallback,
   highAccuracy,
@@ -22,6 +23,7 @@ export default function SettingsModal({
   const [ocrVal, setOcrVal] = useState(ocrModel);
   const [chatVal, setChatVal] = useState(chatModel);
   const [voiceVal, setVoiceVal] = useState(liveVoice || 'Puck');
+  const [teacherVoiceVal, setTeacherVoiceVal] = useState(teacherVoice || 'Kore');
   const [customOcr, setCustomOcr] = useState('');
   const [customChat, setCustomChat] = useState('');
   const [fallbackVal, setFallbackVal] = useState(autoFallback);
@@ -38,13 +40,14 @@ export default function SettingsModal({
       setOcrVal(ocrModel);
       setChatVal(chatModel);
       setVoiceVal(liveVoice || 'Puck');
+      setTeacherVoiceVal(teacherVoice || 'Kore');
       setFallbackVal(autoFallback);
       setAccuracyVal(highAccuracy);
       setTtsVal(ttsEnabled);
       setModelsList(availableModels?.length ? availableModels : CURATED_GEMINI_MODELS);
       setTestResult(null);
     }
-  }, [open, apiKey, ocrModel, chatModel, liveVoice, availableModels, autoFallback, highAccuracy, ttsEnabled]);
+  }, [open, apiKey, ocrModel, chatModel, liveVoice, teacherVoice, availableModels, autoFallback, highAccuracy, ttsEnabled]);
 
   if (!open) return null;
 
@@ -99,6 +102,7 @@ export default function SettingsModal({
       ocrModel: customOcr.trim() || ocrVal,
       chatModel: customChat.trim() || chatVal,
       liveVoice: voiceVal,
+      teacherVoice: teacherVoiceVal,
       autoFallback: fallbackVal,
       highAccuracy: accuracyVal,
       ttsEnabled: ttsVal
@@ -258,19 +262,35 @@ export default function SettingsModal({
               />
             </label>
 
-            <div className="p-3 rounded-2xl bg-orange-50/70 border-2 border-orange-200 space-y-1.5">
-              <div className="font-extrabold text-orange-800">🎙️ リアルタイム通話の「しょうた」の声（Gemini Live）</div>
-              <select
-                value={voiceVal}
-                onChange={(e) => setVoiceVal(e.target.value)}
-                className="w-full px-2.5 py-2 rounded-xl bg-white border-2 border-orange-200 font-bold text-slate-800"
-              >
-                {LIVE_VOICES.map((v) => (
-                  <option key={v.id} value={v.id}>
-                    {v.label}
-                  </option>
-                ))}
-              </select>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <div className="p-3 rounded-2xl bg-orange-50/70 border-2 border-orange-200 space-y-1.5">
+                <div className="font-extrabold text-orange-800">👦 しょうたの声（Live）</div>
+                <select
+                  value={voiceVal}
+                  onChange={(e) => setVoiceVal(e.target.value)}
+                  className="w-full px-2.5 py-2 rounded-xl bg-white border-2 border-orange-200 font-bold text-slate-800"
+                >
+                  {LIVE_VOICES.map((v) => (
+                    <option key={v.id} value={v.id}>
+                      {v.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="p-3 rounded-2xl bg-teal-50/70 border-2 border-teal-200 space-y-1.5">
+                <div className="font-extrabold text-teal-800">👩‍🏫 せんせいの声（Live）</div>
+                <select
+                  value={teacherVoiceVal}
+                  onChange={(e) => setTeacherVoiceVal(e.target.value)}
+                  className="w-full px-2.5 py-2 rounded-xl bg-white border-2 border-teal-200 font-bold text-slate-800"
+                >
+                  {LIVE_VOICES.map((v) => (
+                    <option key={v.id} value={v.id}>
+                      {v.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
             </div>
           </div>
         </div>

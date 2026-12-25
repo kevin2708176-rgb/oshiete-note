@@ -25,6 +25,7 @@ const PEN_COLORS = {
 export default function FullScreenSketchModal({
   open,
   onClose,
+  persona = 'shota',
   subject,
   question,
   hints,
@@ -226,10 +227,14 @@ export default function FullScreenSketchModal({
               </div>
               <span>
                 {liveState === 'speaking'
-                  ? 'しょうたが話してるよ'
+                  ? persona === 'teacher'
+                    ? 'せんせいが話してるよ'
+                    : 'しょうたが話してるよ'
                   : liveMuted
                   ? 'ミュート中'
-                  : 'リアルタイム通話中'}
+                  : persona === 'teacher'
+                  ? 'せんせいと通話中'
+                  : 'しょうたと通話中'}
               </span>
             </div>
           )}
@@ -458,7 +463,11 @@ export default function FullScreenSketchModal({
             style={{ background: 'linear-gradient(135deg,#0ea5e9,#6366f1)', borderColor: '#4338ca' }}
           >
             <Send className="w-4 h-4" />
-            {isLiveActive ? '🎨 今の図を見せる' : 'この図をしょうたに見せる'}
+            {isLiveActive
+              ? '🎨 今の図を見せる'
+              : persona === 'teacher'
+              ? 'この図をせんせいに見せる'
+              : 'この図をしょうたに見せる'}
           </button>
         </div>
       </div>

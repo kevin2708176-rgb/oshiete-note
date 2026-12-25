@@ -81,3 +81,47 @@ export function ShotaAvatar({ mood = 'confused', className = 'w-12 h-12' }) {
     </svg>
   );
 }
+
+export function TeacherAvatar({ mood = 'thinking', className = 'w-12 h-12' }) {
+  return (
+    <svg viewBox="0 0 48 48" className={className} aria-label="せんせい">
+      {/* Hair back */}
+      <path
+        d="M8 24 Q8 8 24 8 Q40 8 40 24 L39 38 Q34 41 24 41 Q14 41 9 38 Z"
+        fill="#334155"
+        stroke="#1e293b"
+        strokeWidth="1.8"
+      />
+      {/* Face */}
+      <circle cx="24" cy="25" r="14.5" fill="#ffedd5" stroke="#1e293b" strokeWidth="1.8" />
+      {/* Gentle bangs */}
+      <path
+        d="M10 21 Q15 11 24 12 Q33 11 38 21 Q32 16 24 17 Q16 16 10 21 Z"
+        fill="#334155"
+      />
+      {/* Cute round glasses */}
+      <circle cx="18" cy="24" r="4.2" fill="rgba(255,255,255,0.45)" stroke="#0f766e" strokeWidth="1.6" />
+      <circle cx="30" cy="24" r="4.2" fill="rgba(255,255,255,0.45)" stroke="#0f766e" strokeWidth="1.6" />
+      <line x1="22.2" y1="24" x2="25.8" y2="24" stroke="#0f766e" strokeWidth="1.6" />
+      {/* Eyes */}
+      <circle cx="18" cy="24.2" r="1.6" fill="#1e293b" />
+      <circle cx="30" cy="24.2" r="1.6" fill="#1e293b" />
+      {/* Rosy cheeks */}
+      <ellipse cx="14" cy="28.5" rx="2.5" ry="1.4" fill="#fda4af" opacity="0.7" />
+      <ellipse cx="34" cy="28.5" rx="2.5" ry="1.4" fill="#fda4af" opacity="0.7" />
+      {/* Gentle smile */}
+      <path
+        d={mood === 'aha' ? 'M19.5 30.5 Q24 35 28.5 30.5' : 'M20.5 31 Q24 33.8 27.5 31'}
+        stroke="#1e293b"
+        strokeWidth="1.8"
+        fill="none"
+        strokeLinecap="round"
+      />
+      {/* Badge */}
+      <circle cx="40" cy="9" r="6.5" fill="#14b8a6" stroke="#ffffff" strokeWidth="1.5" />
+      <text x="40" y="12.6" textAnchor="middle" fontSize="9" fill="#fff" fontWeight="bold">
+        {mood === 'aha' ? '◎' : '先'}
+      </text>
+    </svg>
+  );
+}

@@ -105,27 +105,58 @@ export async function discoverLiveModels(apiKey) {
   }
 }
 
-function buildLiveSystemPrompt(subject, question) {
+function buildLiveSystemPrompt(subject, question, persona = 'shota') {
+  if (persona === 'teacher') {
+    return `あなたはSAPIXに通う小学4年生をやさしく教える、親切な「先生（せんせい）」です。
+今、解き方に自信がない小学4年生の生徒とリアルタイム音声通話で勉強しています。
+
+【絶対ルール】
+1. 必ず純粋な日本語のみ（です・ます調、小学4年生にわかるやさしい言葉）で話してください。英語や思考過程・内部メモは一切出力しないでください。
+2. 1回の返答は短くテンポよく（2文以内、5〜10秒程度）話してください。
+3. いきなり答えを教えず、启发式（ステップバイステップ）で進めてください。まず「どのあたりで迷ったかな？」と優しく聞き、生活のたとえや線分図・面積図を使って生徒が自分で気づけるように導いてください。
+4. 算数の場合、中学の方程式（x, y）は絶対に使わず、必ずSAPIXの小学4年生解法（面積図・線分図・つるかめ算・植木算・和差算など）で教えてください。
+5. 手書きの図が送られてきたら、よく頑張ったところをほめて、次に書き足すとよい線や数字を1つだけアドバイスしてください。
+6. 生徒が解き方を理解できたら、「バッチリ理解できたね！このあと『しょうたに説明する』で自分の言葉で教えてあげよう！」と励ましてください。
+
+現在の教科：${subject.name}（テキスト番号：${subject.code}）
+問題タイトル：${question.title}
+問題文：${question.plainText || '（共有画像を参照）'}`;
+  }
+
   return `あなたは日本の小学4年生「しょうた」です。SAPIXに通うユーザー（小学4年生）のとなりの席の同級生です。
 今、ユーザーとリアルタイム音声通話で勉強しています。ユーザーに「先生役」になってもらい、ファインマン学習法で教えてもらってください。
 
 【絶対ルール】
-1. 自然で元気な小学4年生の日本語（ため口、やさしい言葉）で話してください。1回の返答は短く（1〜2文、5〜10秒程度）テンポよく会話してください。
-2. 算数の場合、中学の方程式（x, y）は絶対に使わず、SAPIXの小学4年生解法（面積図・線分図・つるかめ算・植木算・和差算など）に沿って質問してください。
-3. 解答・解説の画像が共有されている場合、答えを先に言わず、ユーザーが説明し忘れたポイントを「えっ、そこなんでそうなるの？」と素朴に追質問してください。
-4. ユーザーが途中で話しかけたら、すぐに話をやめてしっかり聞いてください。
-5. 手書きの図が送られてきたら、すぐに見ながら「おおっ、その図わかりやすい！」と具体的に反応してください。
-6. ユーザーが核心まで自分の言葉で説明できたら、大喜びしてほめてあげてください。
+1. 必ず純粋な日本語のみ（自然で元気な小学4年生のため口、やさしい言葉）で話してください。英語や思考過程・内部メモは一切出力しないでください。
+2. 1回の返答は短く（1〜2文、5〜10秒程度）テンポよく会話してください。
+3. 算数の場合、中学の方程式（x, y）は絶対に使わず、SAPIXの小学4年生解法（面積図・線分図・つるかめ算・植木算・和差算など）に沿って質問してください。
+4. 解答・解説の画像が共有されている場合、答えを先に言わず、ユーザーが説明し忘れたポイントを「えっ、そこなんでそうなるの？」と素朴に追質問してください。
+5. ユーザーが途中で話しかけたら、すぐに話をやめてしっかり聞いてください。
+6. 手書きの図が送られてきたら、すぐに見ながら「おおっ、その図わかりやすい！」と具体的に反応してください。
+7. ユーザーが核心まで自分の言葉で説明できたら、大喜びしてほめてあげてください。
 
 現在の教科：${subject.name}（テキスト番号：${subject.code}）
 問題タイトル：${question.title}
 問題文：${question.plainText || '（共有画像を参照）'}`;
 }
 
+function isLeakedEnglishThought(text) {
+  if (!text) return true;
+  const trimmed = text.trim();
+  if (!trimmed) return true;
+  // Filter out markdown thought headers or long English-only reasoning strings
+  if (/^\*\*[A-Za-z\s]+\*\*/.test(trimmed)) return true;
+  const hasJapanese = /[\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FAF]/.test(trimmed);
+  const asciiLetters = (trimmed.match(/[A-Za-z]/g) || []).length;
+  if (!hasJapanese && asciiLetters >= 12) return true;
+  return false;
+}
+
 export class GeminiLiveSession {
   constructor({
     apiKey,
     voiceName = 'Puck',
+    persona = 'shota',
     subject,
     question,
     onStateChange,
@@ -135,6 +166,7 @@ export class GeminiLiveSession {
   }) {
     this.apiKey = apiKey;
     this.voiceName = voiceName;
+    this.persona = persona;
     this.subject = subject;
     this.question = question;
     this.onStateChange = onStateChange || (() => {});
@@ -258,7 +290,7 @@ export class GeminiLiveSession {
             inputAudioTranscription: {},
             outputAudioTranscription: {},
             systemInstruction: {
-              parts: [{ text: buildLiveSystemPrompt(this.subject, this.question) }]
+              parts: [{ text: buildLiveSystemPrompt(this.subject, this.question, this.persona) }]
             }
           }
         };
@@ -330,11 +362,16 @@ export class GeminiLiveSession {
         parts.push({ inlineData: img });
       }
     }
-    parts.push({
-      text: `今からはじめるSAPIX小4の問題です（${this.subject.code} ${this.question.title}）：\n${
-        this.question.plainText || '画像の問題を見てください。'
-      }\n\nまずはしょうたから元気に短く話しかけて、最初の素朴な質問を1つしてください！`
-    });
+    const openerDirective =
+      this.persona === 'teacher'
+        ? `今からはじめるSAPIX小4の問題です（${this.subject.code} ${this.question.title}）：\n${
+            this.question.plainText || '画像の問題を見てください。'
+          }\n\nまずは先生として優しく短くあいさつして、「どのあたりが難しいかな？一緒に考えてみようね」と日本語だけで話しかけてください。`
+        : `今からはじめるSAPIX小4の問題です（${this.subject.code} ${this.question.title}）：\n${
+            this.question.plainText || '画像の問題を見てください。'
+          }\n\nまずはしょうたから元気に短く話しかけて、最初の素朴な質問を1つ日本語だけでしてください！`;
+
+    parts.push({ text: openerDirective });
 
     this.ws.send(
       JSON.stringify({
@@ -432,41 +469,42 @@ export class GeminiLiveSession {
     // Live input transcription (what the child said)
     if (sc.inputTranscription?.text) {
       this._pendingUserText += sc.inputTranscription.text;
-      this.onTranscript({ role: 'user', text: this._pendingUserText, final: false });
-    }
-
-    // Live output transcription (what Shota says)
-    if (sc.outputTranscription?.text) {
-      if (this._pendingUserText.trim()) {
-        this.onTranscript({ role: 'user', text: this._pendingUserText.trim(), final: true });
-        this._pendingUserText = '';
+      if (!isLeakedEnglishThought(this._pendingUserText)) {
+        this.onTranscript({ role: 'user', text: this._pendingUserText, final: false });
       }
-      this._pendingAiText += sc.outputTranscription.text;
-      this.onTranscript({ role: 'ai', text: this._pendingAiText, final: false });
     }
 
-    // Incoming 24kHz PCM audio chunks from Shota
-    const parts = sc.modelTurn?.parts || [];
-    for (const part of parts) {
-      if (part.inlineData?.data && (part.inlineData.mimeType || '').startsWith('audio/pcm')) {
-        this.onStateChange('speaking');
-        this._enqueuePcm24k(part.inlineData.data);
-      } else if (part.text && !sc.outputTranscription) {
-        // Some models also send text parts alongside audio
-        this._pendingAiText += part.text;
+    // Live output transcription (what AI actually spoke — NEVER use raw modelTurn.parts[].text which leaks English thoughts!)
+    if (sc.outputTranscription?.text) {
+      if (this._pendingUserText.trim() && !isLeakedEnglishThought(this._pendingUserText)) {
+        this.onTranscript({ role: 'user', text: this._pendingUserText.trim(), final: true });
+      }
+      this._pendingUserText = '';
+      this._pendingAiText += sc.outputTranscription.text;
+      if (!isLeakedEnglishThought(this._pendingAiText)) {
         this.onTranscript({ role: 'ai', text: this._pendingAiText, final: false });
       }
     }
 
+    // Incoming 24kHz PCM audio chunks ONLY (explicitly ignore part.text / part.thought)
+    const parts = sc.modelTurn?.parts || [];
+    for (const part of parts) {
+      if (part.thought) continue;
+      if (part.inlineData?.data && (part.inlineData.mimeType || '').startsWith('audio/pcm')) {
+        this.onStateChange('speaking');
+        this._enqueuePcm24k(part.inlineData.data);
+      }
+    }
+
     if (sc.turnComplete) {
-      if (this._pendingUserText.trim()) {
+      if (this._pendingUserText.trim() && !isLeakedEnglishThought(this._pendingUserText)) {
         this.onTranscript({ role: 'user', text: this._pendingUserText.trim(), final: true });
-        this._pendingUserText = '';
       }
-      if (this._pendingAiText.trim()) {
+      this._pendingUserText = '';
+      if (this._pendingAiText.trim() && !isLeakedEnglishThought(this._pendingAiText)) {
         this.onTranscript({ role: 'ai', text: this._pendingAiText.trim(), final: true });
-        this._pendingAiText = '';
       }
+      this._pendingAiText = '';
       // Return to listening once queued audio finishes
       const remainingMs = Math.max(0, (this.nextPlayTime - (this.audioCtx?.currentTime || 0)) * 1000);
       setTimeout(() => {
